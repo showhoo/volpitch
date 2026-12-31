@@ -1,6 +1,6 @@
 # Chrome Web Store Listing — VolPitch — Volume Booster, Pitch & Speed
 
-> Last Updated: 2026-12-31
+> Last Updated: 2027-01-01
 
 ## Store Listing
 
@@ -52,10 +52,10 @@ English (with built-in Simplified Chinese `zh_CN` localization)
 | Asset | Dimensions | Status | Filename |
 |-------|-----------|--------|----------|
 | Store Icon [REQUIRED] | 128×128 PNG | ✅ Ready | `extension/icons/icon-128.png` |
-| Screenshot 1 [REQUIRED] | 1280×800 | ⬜ Capture before submission | `store-assets/screenshot-1-workbench.png` |
-| Screenshot 2 [RECOMMENDED] | 1280×800 | ⬜ Capture before submission | `store-assets/screenshot-2-eq-ab-loop.png` |
-| Screenshot 3 [RECOMMENDED] | 1280×800 | ⬜ Capture before submission | `store-assets/screenshot-3-multitab.png` |
-| Small Promo Tile [RECOMMENDED] | 440×280 | ⬜ Create before submission | `store-assets/promo-small-440x280.png` |
+| Screenshot 1 [REQUIRED] | 1280×800 PNG | ✅ Ready | `assets/store-screenshots/01-600-volume-booster-and-pitch-shifter.png` |
+| Screenshot 2 [RECOMMENDED] | 1280×800 PNG | ✅ Ready | `assets/store-screenshots/02-3band-eq-and-ab-practice-loop.png` |
+| Screenshot 3 [RECOMMENDED] | 1280×800 PNG | ✅ Ready | `assets/store-screenshots/03-multitab-audio-switcher-and-site-memory.png` |
+| Small Promo Tile [RECOMMENDED] | 440×280 PNG | ✅ Ready | `assets/store-screenshots/promo-small-440x280.png` |
 
 ### Screenshot Notes
 1. **Screenshot 1**: VolPitch popup open over a music video showing the live animated VU meter, 250% volume boost with Soft Limiter, +2 semitone pitch shift, and active toolbar badge.
@@ -149,7 +149,7 @@ https://isot.si/volpitch/
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| 0.1.0 | 2026-12-31 | Initial dual-browser MV3 release: 0–600% volume boost with soft limiter, CSP-proof 4-phase Hann pitch shifter (±12 semitones & ±50 cents) with 0ms dry bypass, 0.25x–4.00x pitch-preserving tempo control, 3-band EQ, mono mix, A-B practice loop studio, 5 one-click sound presets, live VU meter, multi-tab audio switcher, CORS safety guard, and per-site memory. | Draft |
+| 0.1.0 | 2027-01-01 | Initial dual-browser MV3 release: 0–600% volume boost with soft limiter, CSP-proof 4-phase Hann pitch shifter (±12 semitones & ±50 cents) with 0ms dry bypass, 0.25x–4.00x pitch-preserving tempo control, 3-band EQ, mono mix, A-B practice loop studio, 5 one-click sound presets, live VU meter, multi-tab audio switcher, CORS safety guard, and per-site memory (52/52 tests PASS, `web-ext lint` 0/0/0). | Ready for Submission |
 
 ## Review Notes
 
