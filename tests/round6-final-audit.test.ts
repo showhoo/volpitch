@@ -646,3 +646,12 @@ test("Round 6 Bug 3: hasHostAccessForUrl fails closed (false) when permissions.c
     env.restore();
   }
 });
+
+test("Live-extension UI audit: body.popup-body uses 100% (not 100vw) so Windows vertical scrollbar never causes horizontal overflow", () => {
+  const css = fs.readFileSync(path.join(process.cwd(), "extension", "styles", "ui.css"), "utf8");
+  const bodyBlock = css.match(/body\.popup-body\s*\{[\s\S]*?\}/)?.[0] ?? "";
+  assert.ok(bodyBlock.length > 0, "body.popup-body block must exist");
+  assert.ok(!bodyBlock.includes("100vw"), "body.popup-body must NOT use 100vw (overflows Windows 15px scrollbar)");
+  assert.match(bodyBlock, /width:\s*min\(380px,\s*100%\)/);
+  assert.match(bodyBlock, /max-width:\s*100%/);
+});
