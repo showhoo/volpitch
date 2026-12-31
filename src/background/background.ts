@@ -28,6 +28,7 @@ import {
   isSupportedPageUrl,
   isTrustedRuntimeSender,
   normalizeHostname,
+  parseTabSessionMap,
   removeSiteProfile,
   removeTabFromSessionMap,
   saveSiteProfile,
@@ -78,17 +79,13 @@ function emptyStatus(): MediaStatusSnapshot {
 async function readSessionMap(): Promise<Record<string, StoredTabSessionEntry>> {
   const sessionArea = ext?.storage?.session;
   if (!sessionArea?.get) {
-    return { ...memoryFallbackMap };
+    return parseTabSessionMap(memoryFallbackMap);
   }
   try {
     const res = await sessionArea.get(SESSION_TABS_KEY);
-    const raw = res?.[SESSION_TABS_KEY];
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      return raw as Record<string, StoredTabSessionEntry>;
-    }
-    return {};
+    return parseTabSessionMap(res?.[SESSION_TABS_KEY]);
   } catch {
-    return { ...memoryFallbackMap };
+    return parseTabSessionMap(memoryFallbackMap);
   }
 }
 
@@ -713,7 +710,21 @@ ext?.runtime?.onMessage?.addListener?.(
               sendResponse({ ok: false, error: "Invalid tabId" });
               return;
             }
-            const status = await pollStatusRecoverer.pollStatus(message.tabId);
+            const tabId = message.tabId;
+            const pollStartedAt = Date.now();
+            const storedBefore = await getTabStoredEntry(tabId);
+            const status = await pollStatusRecoverer.pollStatus(tabId);
+            // If an active A-B loop auto-cleared in the content controller (e.g. SPA video src
+            // change), reconcile stored session + toolbar badge without clobbering newer actions.
+            if (storedBefore?.abLoop?.enabled && !status.abLoop.enabled) {
+              await tabMutationQueue.enqueue(tabId, async () => {
+                const latest = await getTabStoredEntry(tabId);
+                if (latest?.abLoop?.enabled && latest.updatedAt <= pollStartedAt) {
+                  await setTabStoredEntry(tabId, latest.settings, status.abLoop, latest.hostname);
+                  await updateTabBadge(tabId, latest.settings, status.abLoop);
+                }
+              });
+            }
             sendResponse({ ok: true, data: status });
             return;
           }

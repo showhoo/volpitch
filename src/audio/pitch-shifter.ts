@@ -89,11 +89,15 @@ export class FourPhasePitchShifter {
     if (this.modulator || this.disposed) return;
 
     const now = this.ctx.currentTime;
+    const safeSampleRate =
+      Number.isFinite(this.ctx.sampleRate) && this.ctx.sampleRate >= 8000
+        ? this.ctx.sampleRate
+        : 48_000;
     const { ramps, windows } = generatePitchModulationChannels(PITCH_BUFFER_LENGTH);
     const modBuffer = this.ctx.createBuffer(
       PITCH_PHASE_COUNT * 2,
       PITCH_BUFFER_LENGTH,
-      this.ctx.sampleRate,
+      safeSampleRate,
     );
 
     for (let k = 0; k < PITCH_PHASE_COUNT; k++) {

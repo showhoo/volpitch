@@ -3,6 +3,7 @@
  * Uses `storage.local` with strict schema sanitization, sender verification, and prototype-pollution defense.
  */
 
+import { sanitizeAbLoopState } from "../audio/dsp-math.js";
 import { sanitizeAudioSettings } from "./presets.js";
 import type { AbLoopState, AudioSettings, SiteProfile, UiPreferences, VolPitchLanguage } from "./types.js";
 
@@ -110,6 +111,36 @@ export interface StoredTabSessionEntry {
 }
 
 /**
+ * Sanitizes an untrusted tab-session dictionary loaded from `storage.session` into a safe
+ * prototype-pollution-free map containing only valid non-negative integer tab IDs.
+ */
+export function parseTabSessionMap(raw: unknown): Record<string, StoredTabSessionEntry> {
+  const clean: Record<string, StoredTabSessionEntry> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return clean;
+  }
+
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (FORBIDDEN_KEYS.has(key) || !/^\d+$/.test(key)) continue;
+    if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+    const rec = val as Record<string, unknown>;
+    const hostname =
+      typeof rec.hostname === "string" ? normalizeHostname(rec.hostname) : null;
+    const updatedAt =
+      typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt)
+        ? rec.updatedAt
+        : Date.now();
+    clean[key] = {
+      settings: sanitizeAudioSettings(rec.settings),
+      abLoop: sanitizeAbLoopState(rec.abLoop),
+      hostname,
+      updatedAt,
+    };
+  }
+  return clean;
+}
+
+/**
  * Pure helper to remove a closed tab ID from a session map without mutating caller input.
  */
 export function removeTabFromSessionMap(
@@ -117,6 +148,7 @@ export function removeTabFromSessionMap(
   tabId: number,
 ): Record<string, StoredTabSessionEntry> {
   const next: Record<string, StoredTabSessionEntry> = {};
+  if (!map || typeof map !== "object") return next;
   const targetKey = String(tabId);
   for (const [k, v] of Object.entries(map)) {
     if (k !== targetKey && !FORBIDDEN_KEYS.has(k)) {
@@ -184,6 +216,7 @@ export function isSupportedPageUrl(url: string | null | undefined): boolean {
 
 /**
  * Sanitizes an untrusted site-profile dictionary loaded from storage into a safe null-prototype map.
+ * Deduplicates case-insensitive hostnames keeping the most recent `updatedAt`, and caps at `MAX_SAVED_SITES`.
  */
 export function parseSiteProfilesMap(raw: unknown): Record<string, SiteProfile> {
   const clean: Record<string, SiteProfile> = Object.create(null) as Record<string, SiteProfile>;
@@ -191,24 +224,27 @@ export function parseSiteProfilesMap(raw: unknown): Record<string, SiteProfile> 
     return clean;
   }
 
-  const entries: SiteProfile[] = [];
+  const deduped = new Map<string, SiteProfile>();
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
     if (FORBIDDEN_KEYS.has(key)) continue;
     const host = normalizeHostname(key);
-    if (!host || !val || typeof val !== "object") continue;
+    if (!host || !val || typeof val !== "object" || Array.isArray(val)) continue;
     const rec = val as Record<string, unknown>;
     const updatedAt =
       typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt)
         ? rec.updatedAt
         : Date.now();
-    entries.push({
-      hostname: host,
-      settings: sanitizeAudioSettings(rec.settings),
-      updatedAt,
-    });
+    const existing = deduped.get(host);
+    if (!existing || updatedAt > existing.updatedAt) {
+      deduped.set(host, {
+        hostname: host,
+        settings: sanitizeAudioSettings(rec.settings),
+        updatedAt,
+      });
+    }
   }
 
-  entries.sort((a, b) => b.updatedAt - a.updatedAt);
+  const entries = Array.from(deduped.values()).sort((a, b) => b.updatedAt - a.updatedAt);
   for (const profile of entries.slice(0, MAX_SAVED_SITES)) {
     clean[profile.hostname] = profile;
   }
@@ -219,16 +255,32 @@ export function serializeSiteProfilesMap(
   map: Record<string, SiteProfile>,
 ): Record<string, SiteProfile> {
   const out: Record<string, SiteProfile> = {};
-  const list = Object.values(map)
-    .filter((p) => p && !FORBIDDEN_KEYS.has(p.hostname))
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    return out;
+  }
+  const deduped = new Map<string, SiteProfile>();
+  for (const p of Object.values(map)) {
+    if (!p || typeof p !== "object" || Array.isArray(p)) continue;
+    const host = normalizeHostname(p.hostname);
+    if (!host || FORBIDDEN_KEYS.has(host)) continue;
+    const updatedAt =
+      typeof p.updatedAt === "number" && Number.isFinite(p.updatedAt)
+        ? p.updatedAt
+        : Date.now();
+    const existing = deduped.get(host);
+    if (!existing || updatedAt > existing.updatedAt) {
+      deduped.set(host, {
+        hostname: host,
+        settings: sanitizeAudioSettings(p.settings),
+        updatedAt,
+      });
+    }
+  }
+  const list = Array.from(deduped.values())
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, MAX_SAVED_SITES);
   for (const item of list) {
-    out[item.hostname] = {
-      hostname: item.hostname,
-      settings: sanitizeAudioSettings(item.settings),
-      updatedAt: item.updatedAt,
-    };
+    out[item.hostname] = item;
   }
   return out;
 }
@@ -300,7 +352,7 @@ export async function loadUiPreferences(defaultLang: VolPitchLanguage): Promise<
   try {
     const res = await area.get(UI_PREFS_STORAGE_KEY);
     const raw = res?.[UI_PREFS_STORAGE_KEY];
-    if (!raw || typeof raw !== "object") return fallback;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fallback;
     const obj = raw as Record<string, unknown>;
     return {
       language: obj.language === "zh-CN" || obj.language === "en" ? obj.language : defaultLang,

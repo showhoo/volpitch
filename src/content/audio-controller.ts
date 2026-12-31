@@ -32,6 +32,7 @@ import {
   initAudioParam,
   isLiveMediaDuration,
   needsWebAudioProcessing,
+  reconcileAbLoopForDuration,
   reduceAbLoop,
   sanitizeAbLoopAction,
   selectPrimaryMediaIndex,
@@ -57,6 +58,13 @@ interface AttachedMediaRecord {
   source: MediaElementAudioSourceNode;
   ctx: AudioContext;
   connectedToMaster: boolean;
+}
+
+interface AbLoopOwner {
+  element: HTMLMediaElement;
+  currentSrc: string;
+  src: string;
+  srcObject: MediaProvider | null;
 }
 
 interface MediaElementCompat extends HTMLMediaElement {
@@ -85,6 +93,7 @@ export class VolPitchTabController {
 
   private readonly attachedMap = new WeakMap<HTMLMediaElement, AttachedMediaRecord>();
   private readonly observedSet = new WeakSet<HTMLMediaElement>();
+  private readonly observedShadowRoots = new WeakSet<ShadowRoot>();
   private readonly corsSafeSet = new WeakSet<HTMLMediaElement>();
   private readonly corsDegradedSet = new WeakSet<HTMLMediaElement>();
   private readonly corsFallbackTouched = new WeakSet<HTMLMediaElement>();
@@ -97,6 +106,7 @@ export class VolPitchTabController {
 
   private settings: AudioSettings = cloneDefaultSettings();
   private abLoop: AbLoopState = createEmptyAbLoop();
+  private abOwner: AbLoopOwner | null = null;
   private abTimer: number | null = null;
   private observer: MutationObserver | null = null;
   private scanScheduled = false;
@@ -259,10 +269,18 @@ export class VolPitchTabController {
           out.add(node as HTMLMediaElement);
         }
       }
-      // Penetrate open Shadow DOM trees
+      // Penetrate open Shadow DOM trees and observe future dynamic mutations inside them
       const all = root.querySelectorAll("*");
       for (const el of all) {
         if (el.shadowRoot) {
+          if (this.observer && !this.observedShadowRoots.has(el.shadowRoot)) {
+            try {
+              this.observer.observe(el.shadowRoot, { childList: true, subtree: true });
+              this.observedShadowRoots.add(el.shadowRoot);
+            } catch {
+              // ignore non-observable shadow root
+            }
+          }
           this.collectMediaElements(el.shadowRoot, out);
         }
       }
@@ -313,6 +331,8 @@ export class VolPitchTabController {
         this.applyPlaybackSpeedToElement(el);
       }
     }
+
+    this.reconcileAbLoopWithPrimary(this.getPrimaryMediaElement());
   }
 
   private scheduleScan(): void {
@@ -343,11 +363,36 @@ export class VolPitchTabController {
       if (this.graphEngaged) {
         this.resumeContextIfNeeded();
       }
+      if (this.hasAbLoopState()) {
+        this.reconcileAbLoopWithPrimary(this.getPrimaryMediaElement());
+      }
     };
 
     el.addEventListener("loadedmetadata", onMediaReady, { signal });
     el.addEventListener("play", onMediaReady, { signal });
     el.addEventListener("playing", onMediaReady, { signal });
+
+    el.addEventListener(
+      "emptied",
+      () => {
+        if (this.disposed) return;
+        if (this.abOwner?.element === el) {
+          this.clearAbLoop();
+        }
+      },
+      { signal },
+    );
+
+    el.addEventListener(
+      "durationchange",
+      () => {
+        if (this.disposed) return;
+        if (this.hasAbLoopState()) {
+          this.reconcileAbLoopWithPrimary(this.getPrimaryMediaElement());
+        }
+      },
+      { signal },
+    );
 
     el.addEventListener(
       "ratechange",
@@ -580,6 +625,100 @@ export class VolPitchTabController {
     return idx >= 0 ? (candidates[idx] ?? null) : null;
   }
 
+  private hasAbLoopState(): boolean {
+    return (
+      this.abLoop.aTime !== null ||
+      this.abLoop.bTime !== null ||
+      this.abLoop.enabled ||
+      this.abLoop.loopCount > 0
+    );
+  }
+
+  private readMediaSourcePair(el: HTMLMediaElement): {
+    currentSrc: string;
+    src: string;
+    srcObject: MediaProvider | null;
+  } {
+    const currentSrc = typeof el.currentSrc === "string" ? el.currentSrc.trim() : "";
+    const attrSrc = typeof el.getAttribute === "function" ? el.getAttribute("src") : null;
+    const propSrc = typeof el.src === "string" ? el.src : "";
+    const src = (propSrc || attrSrc || "").trim();
+    return {
+      currentSrc,
+      src,
+      srcObject: el.srcObject ?? null,
+    };
+  }
+
+  private captureAbOwner(el: HTMLMediaElement): AbLoopOwner {
+    const pair = this.readMediaSourcePair(el);
+    return {
+      element: el,
+      currentSrc: pair.currentSrc,
+      src: pair.src,
+      srcObject: pair.srcObject,
+    };
+  }
+
+  private hasAbOwnerSourceChanged(el: HTMLMediaElement, owner: AbLoopOwner): boolean {
+    const now = this.readMediaSourcePair(el);
+    if (now.srcObject !== owner.srcObject) return true;
+    if (owner.currentSrc && now.currentSrc && now.currentSrc !== owner.currentSrc) return true;
+    if (owner.src && now.src && now.src !== owner.src) return true;
+    if ((owner.currentSrc || owner.src) && !now.currentSrc && !now.src && !now.srcObject) {
+      return true;
+    }
+    return false;
+  }
+
+  private clearAbLoop(): void {
+    this.abLoop = createEmptyAbLoop();
+    this.abOwner = null;
+    this.updateAbTimer();
+  }
+
+  private reconcileAbLoopWithPrimary(primary: HTMLMediaElement | null): void {
+    if (!this.hasAbLoopState()) {
+      this.abOwner = null;
+      this.updateAbTimer();
+      return;
+    }
+
+    if (!primary) {
+      this.clearAbLoop();
+      return;
+    }
+
+    if (this.abOwner) {
+      if (!this.abOwner.element.isConnected || primary !== this.abOwner.element) {
+        this.clearAbLoop();
+        return;
+      }
+      if (this.hasAbOwnerSourceChanged(primary, this.abOwner)) {
+        this.clearAbLoop();
+        return;
+      }
+      const nowPair = this.readMediaSourcePair(primary);
+      if (!this.abOwner.currentSrc && nowPair.currentSrc) {
+        this.abOwner.currentSrc = nowPair.currentSrc;
+      }
+      if (!this.abOwner.src && nowPair.src) {
+        this.abOwner.src = nowPair.src;
+      }
+    } else {
+      this.abOwner = this.captureAbOwner(primary);
+    }
+
+    const reconciled = reconcileAbLoopForDuration(this.abLoop, primary.duration);
+    if (reconciled.changed) {
+      this.abLoop = reconciled.state;
+      if (!this.hasAbLoopState()) {
+        this.abOwner = null;
+      }
+      this.updateAbTimer();
+    }
+  }
+
   private updateAbTimer(): void {
     const shouldRun =
       this.abLoop.enabled && this.abLoop.aTime !== null && this.abLoop.bTime !== null;
@@ -593,14 +732,14 @@ export class VolPitchTabController {
   }
 
   private tickAbLoop(): void {
-    const primary = this.getPrimaryMediaElement();
-    if (!primary) return;
-
-    if (isLiveMediaDuration(primary.duration)) {
-      this.abLoop = createEmptyAbLoop();
-      this.updateAbTimer();
+    if (this.disposed) {
+      this.clearAbLoop();
       return;
     }
+    this.pruneDisconnectedMedia();
+    const primary = this.getPrimaryMediaElement();
+    this.reconcileAbLoopWithPrimary(primary);
+    if (!primary || !this.abLoop.enabled) return;
 
     const next = reduceAbLoop(
       this.abLoop,
@@ -609,6 +748,11 @@ export class VolPitchTabController {
       primary.duration,
     );
     this.abLoop = next.state;
+    if (!this.hasAbLoopState()) {
+      this.abOwner = null;
+      this.updateAbTimer();
+      return;
+    }
     if (next.seekTo !== null) {
       try {
         primary.currentTime = next.seekTo;
@@ -650,15 +794,28 @@ export class VolPitchTabController {
     const action = sanitizeAbLoopAction(rawAction);
     if (!action) return this.getStatus();
 
+    if (action.kind === "clear") {
+      this.clearAbLoop();
+      return this.getStatus();
+    }
+
     this.scanAndBindAllMedia();
     const primary = this.getPrimaryMediaElement();
-    const cur = primary?.currentTime ?? 0;
-    const dur = primary?.duration ?? 0;
+    this.reconcileAbLoopWithPrimary(primary);
+
+    if (!primary) {
+      this.clearAbLoop();
+      return this.getStatus();
+    }
+
+    const cur = primary.currentTime;
+    const dur = primary.duration;
 
     const res = reduceAbLoop(this.abLoop, action, cur, dur);
     this.abLoop = res.state;
+    this.abOwner = this.hasAbLoopState() ? this.captureAbOwner(primary) : null;
 
-    if (primary && res.seekTo !== null && !isLiveMediaDuration(primary.duration)) {
+    if (res.seekTo !== null && !isLiveMediaDuration(primary.duration)) {
       try {
         primary.currentTime = res.seekTo;
       } catch {
@@ -676,8 +833,7 @@ export class VolPitchTabController {
   resetAll(): MediaStatusSnapshot {
     const wasSpeedEngaged = this.speedEngaged;
     this.settings = cloneDefaultSettings();
-    this.abLoop = createEmptyAbLoop();
-    this.updateAbTimer();
+    this.clearAbLoop();
     this.scanAndBindAllMedia();
     if (wasSpeedEngaged) {
       for (const el of this.trackedElements) {
@@ -711,11 +867,8 @@ export class VolPitchTabController {
     }
 
     const primary = this.getPrimaryMediaElement();
+    this.reconcileAbLoopWithPrimary(primary);
     const isLiveStream = Boolean(primary && isLiveMediaDuration(primary.duration));
-    if (isLiveStream && this.abLoop.enabled) {
-      this.abLoop = createEmptyAbLoop();
-      this.updateAbTimer();
-    }
 
     let meter = { rms: 0, peak: 0, db: -60, clipping: false, active: false };
     if (this.analyser && this.analyserBuf && this.ctx?.state === "running") {

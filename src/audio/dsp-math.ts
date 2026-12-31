@@ -66,12 +66,14 @@ export function smoothAudioParam(
     try {
       param.cancelAndHoldAtTime(safeNow);
     } catch {
+      const safeCur = Number.isFinite(param.value) ? param.value : safeTarget;
       param.cancelScheduledValues(safeNow);
-      param.setValueAtTime(param.value, safeNow);
+      param.setValueAtTime(safeCur, safeNow);
     }
   } else {
+    const safeCur = Number.isFinite(param.value) ? param.value : safeTarget;
     param.cancelScheduledValues(safeNow);
-    param.setValueAtTime(param.value, safeNow);
+    param.setValueAtTime(safeCur, safeNow);
   }
   param.setTargetAtTime(safeTarget, safeNow, safeTau);
 }
@@ -224,8 +226,10 @@ export function computePitchModulation(
     Number.isFinite(bufferLength) && bufferLength >= 64
       ? Math.round(bufferLength)
       : PITCH_BUFFER_LENGTH;
-  const safeWindow = clamp(windowSec, 0.02, 0.2);
-  const safeBase = clamp(baseDelaySec, 0.001, 0.02);
+  const safeWindow = Number.isFinite(windowSec) ? clamp(windowSec, 0.02, 0.2) : PITCH_WINDOW_SEC;
+  const safeBase = Number.isFinite(baseDelaySec)
+    ? clamp(baseDelaySec, 0.001, 0.02)
+    : PITCH_BASE_DELAY_SEC;
 
   if (isPitchBypass(semitones, cents)) {
     return {
@@ -244,7 +248,7 @@ export function computePitchModulation(
   const delaySlopePerSec = 1 - ratio;
   const modFrequencyHz = Math.abs(delaySlopePerSec) / safeWindow;
   const bufferDurationSec = safeLen / safeRate;
-  const playbackRate = clamp(modFrequencyHz * bufferDurationSec, 0, 16);
+  const playbackRate = clamp(modFrequencyHz * bufferDurationSec, 0, 64);
 
   if (ratio > 1) {
     // Pitch UP: delay sweeps downward from (d0 + W) to d0 as ascending ramp goes 0 -> 1
@@ -452,14 +456,17 @@ export function selectPrimaryMediaIndex(candidates: MediaCandidateInfo[]): numbe
 
   for (let i = 0; i < candidates.length; i++) {
     const c = candidates[i]!;
-    const isPlaying = !c.paused && !c.ended && c.readyState >= 2;
+    const isPlayingReady = !c.paused && !c.ended && c.readyState >= 2;
+    const isPlayingOrSeeking = !c.paused && !c.ended && c.readyState >= 1;
     const isAudible = !c.muted && c.volume > 0;
     const hasFiniteDur = Number.isFinite(c.duration) && c.duration > 0;
     const isLive = c.duration === Number.POSITIVE_INFINITY;
 
     let score = 0;
-    if (isPlaying && isAudible) score += 1_000_000;
-    else if (isPlaying) score += 100_000;
+    if (isPlayingReady && isAudible) score += 1_000_000;
+    else if (isPlayingOrSeeking && isAudible) score += 500_000;
+    else if (isPlayingReady) score += 100_000;
+    else if (isPlayingOrSeeking) score += 50_000;
     else if (isAudible && (hasFiniteDur || isLive)) score += 10_000;
     else if (hasFiniteDur || isLive) score += 1_000;
 
@@ -499,6 +506,103 @@ export function createEmptyAbLoop(): AbLoopState {
   };
 }
 
+/**
+ * Sanitizes an untrusted or persisted AbLoopState (e.g. from storage.session) so corrupted
+ * non-finite values, wrong types, or inverted ranges never break playback or badge state.
+ */
+export function sanitizeAbLoopState(raw: unknown): AbLoopState {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return createEmptyAbLoop();
+  }
+  const obj = raw as Record<string, unknown>;
+  const aTime =
+    typeof obj.aTime === "number" && Number.isFinite(obj.aTime) && obj.aTime >= 0
+      ? roundTime(obj.aTime)
+      : null;
+  const bTime =
+    typeof obj.bTime === "number" && Number.isFinite(obj.bTime) && obj.bTime >= 0
+      ? roundTime(obj.bTime)
+      : null;
+  const loopCount =
+    typeof obj.loopCount === "number" && Number.isFinite(obj.loopCount) && obj.loopCount >= 0
+      ? Math.floor(obj.loopCount)
+      : 0;
+
+  if (aTime !== null && bTime !== null && bTime <= aTime) {
+    return createEmptyAbLoop();
+  }
+  const enabled = Boolean(obj.enabled) && aTime !== null && bTime !== null;
+  return { aTime, bTime, enabled, loopCount };
+}
+
+/**
+ * Tolerance (seconds) when finite media duration refines slightly below bTime (e.g. VBR audio);
+ * larger drops indicate a new/shorter track and clear the stale A-B loop cleanly.
+ */
+export const AB_DURATION_SHRINK_TOLERANCE_SEC = 0.5;
+
+/**
+ * Reconciles an active or partially-set A-B loop against a media element's current duration.
+ * Automatically clears stale markers if the media turns into a live stream (Infinity), becomes
+ * shorter than `aTime + AB_MIN_GAP_SEC`, or shrinks significantly below `bTime`.
+ */
+export function reconcileAbLoopForDuration(
+  loop: AbLoopState,
+  duration: number,
+): { state: AbLoopState; changed: boolean } {
+  const isEmpty =
+    loop.aTime === null && loop.bTime === null && !loop.enabled && loop.loopCount === 0;
+  if (isEmpty) {
+    return { state: loop, changed: false };
+  }
+
+  if (isLiveMediaDuration(duration)) {
+    return { state: createEmptyAbLoop(), changed: true };
+  }
+
+  // Metadata not loaded yet (0 / NaN) — leave unchanged until finite duration or src-change arrives
+  if (!Number.isFinite(duration) || duration <= 0) {
+    return { state: loop, changed: false };
+  }
+
+  if (duration < AB_MIN_GAP_SEC - 1e-6) {
+    return { state: createEmptyAbLoop(), changed: true };
+  }
+
+  if (
+    loop.aTime !== null &&
+    (!Number.isFinite(loop.aTime) ||
+      loop.aTime < 0 ||
+      duration < loop.aTime + AB_MIN_GAP_SEC - 1e-6)
+  ) {
+    return { state: createEmptyAbLoop(), changed: true };
+  }
+
+  if (loop.bTime !== null) {
+    if (
+      !Number.isFinite(loop.bTime) ||
+      loop.bTime < 0 ||
+      loop.bTime > duration + AB_DURATION_SHRINK_TOLERANCE_SEC
+    ) {
+      return { state: createEmptyAbLoop(), changed: true };
+    }
+    if (loop.aTime !== null && loop.bTime <= loop.aTime) {
+      return { state: createEmptyAbLoop(), changed: true };
+    }
+    if (loop.bTime > duration) {
+      const clampedB = roundTime(duration);
+      if (loop.aTime !== null && clampedB < loop.aTime + AB_MIN_GAP_SEC - 1e-6) {
+        return { state: createEmptyAbLoop(), changed: true };
+      }
+      if (clampedB !== loop.bTime) {
+        return { state: { ...loop, bTime: clampedB }, changed: true };
+      }
+    }
+  }
+
+  return { state: loop, changed: false };
+}
+
 function safeFiniteDuration(duration: number, currentTime: number): number | null {
   if (duration === Number.POSITIVE_INFINITY) return null;
   if (Number.isFinite(duration) && duration > 0) return duration;
@@ -532,6 +636,11 @@ export function reduceAbLoop(
     return { state: createEmptyAbLoop(), seekTo: null };
   }
 
+  // Guard against ultra-short finite clips (< AB_MIN_GAP_SEC) that cannot fit a valid A-B loop
+  if (Number.isFinite(durationRaw) && durationRaw > 0 && durationRaw < AB_MIN_GAP_SEC - 1e-6) {
+    return { state: createEmptyAbLoop(), seekTo: null };
+  }
+
   const cur = Number.isFinite(currentTimeRaw) && currentTimeRaw >= 0 ? currentTimeRaw : 0;
   const maxDur = safeFiniteDuration(durationRaw, cur);
   if (maxDur === null) {
@@ -541,7 +650,7 @@ export function reduceAbLoop(
   switch (action.kind) {
     case "set-a": {
       const aTime = roundTime(clamp(cur, 0, Math.max(0, maxDur - AB_MIN_GAP_SEC)));
-      if (prev.bTime !== null && prev.bTime <= aTime + AB_MIN_GAP_SEC) {
+      if (prev.bTime !== null && prev.bTime < aTime + AB_MIN_GAP_SEC - 1e-6) {
         return {
           state: { aTime, bTime: null, enabled: false, loopCount: 0 },
           seekTo: null,
@@ -566,7 +675,7 @@ export function reduceAbLoop(
             newB = roundTime(Math.min(maxDur, newA + AB_MIN_GAP_SEC));
           }
         }
-        if (newB - newA < 0.2 - 1e-6) {
+        if (newB - newA < AB_MIN_GAP_SEC - 1e-6) {
           return { state: prev, seekTo: null };
         }
         return {
@@ -578,7 +687,7 @@ export function reduceAbLoop(
       const aBase = prev.aTime !== null ? roundTime(clamp(prev.aTime, 0, maxDur)) : 0;
       const minB = Math.min(maxDur, aBase + AB_MIN_GAP_SEC);
       const bTime = roundTime(clamp(Math.max(clampedCur, minB), minB, maxDur));
-      if (bTime - aBase < 0.2 - 1e-6) {
+      if (bTime - aBase < AB_MIN_GAP_SEC - 1e-6) {
         return { state: prev, seekTo: null };
       }
       return {
@@ -606,7 +715,7 @@ export function reduceAbLoop(
 
     case "nudge-a": {
       if (prev.aTime === null) return { state: prev, seekTo: null };
-      const delta = clamp(action.deltaSec, -10, 10);
+      const delta = Number.isFinite(action.deltaSec) ? clamp(action.deltaSec, -10, 10) : 0;
       const maxAllowableA = Math.max(0, maxDur - AB_MIN_GAP_SEC);
       const upper =
         prev.bTime !== null
@@ -624,7 +733,7 @@ export function reduceAbLoop(
 
     case "nudge-b": {
       if (prev.bTime === null) return { state: prev, seekTo: null };
-      const delta = clamp(action.deltaSec, -10, 10);
+      const delta = Number.isFinite(action.deltaSec) ? clamp(action.deltaSec, -10, 10) : 0;
       const lower = Math.min(
         maxDur,
         prev.aTime !== null ? prev.aTime + AB_MIN_GAP_SEC : AB_MIN_GAP_SEC,
@@ -648,13 +757,18 @@ export function reduceAbLoop(
       ) {
         return { state: prev, seekTo: null };
       }
-      if (cur >= prev.bTime || action.ended) {
+      const reconciled = reconcileAbLoopForDuration(prev, durationRaw);
+      const active = reconciled.state;
+      if (!active.enabled || active.aTime === null || active.bTime === null) {
+        return { state: active, seekTo: null };
+      }
+      if (cur >= active.bTime || action.ended) {
         return {
-          state: { ...prev, loopCount: prev.loopCount + 1 },
-          seekTo: prev.aTime,
+          state: { ...active, loopCount: active.loopCount + 1 },
+          seekTo: active.aTime,
         };
       }
-      return { state: prev, seekTo: null };
+      return { state: active, seekTo: null };
     }
   }
 }
@@ -671,7 +785,10 @@ export function sanitizeAbLoopAction(raw: unknown): AbLoopAction | null {
       return { kind: obj.kind };
     case "nudge-a":
     case "nudge-b": {
-      const delta = typeof obj.deltaSec === "number" ? clamp(obj.deltaSec, -10, 10) : 0;
+      const delta =
+        typeof obj.deltaSec === "number" && Number.isFinite(obj.deltaSec)
+          ? clamp(obj.deltaSec, -10, 10)
+          : 0;
       return { kind: obj.kind, deltaSec: delta };
     }
     default:
