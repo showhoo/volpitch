@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { FourPhasePitchShifter } from "../src/audio/pitch-shifter.js";
 import { CONTROLLER_GLOBAL_KEY, VolPitchTabController } from "../src/content/audio-controller.js";
 import { cloneDefaultSettings } from "../src/shared/presets.js";
 
@@ -146,6 +147,7 @@ function installFakeBrowserEnv(mediaElements: any[], origin = "https://player.ex
     gains: any[] = [];
     bufferSources: any[] = [];
     mediaSources: any[] = [];
+    private readonly boundMediaElements = new WeakSet<any>();
 
     constructor() {
       audioCtxInstances.push(this);
@@ -230,6 +232,12 @@ function installFakeBrowserEnv(mediaElements: any[], origin = "https://player.ex
     }
 
     createMediaElementSource(el: any) {
+      if (this.boundMediaElements.has(el)) {
+        throw new Error(
+          "InvalidStateError: HTMLMediaElement already connected previously to a MediaElementAudioSourceNode",
+        );
+      }
+      this.boundMediaElements.add(el);
       const node: any = new FakeAudioNode("mediaSource");
       node.mediaElement = el;
       this.mediaSources.push(node);
@@ -258,7 +266,7 @@ function installFakeBrowserEnv(mediaElements: any[], origin = "https://player.ex
   g.document = {
     documentElement: null,
     querySelectorAll(selector: string) {
-      if (selector === "video, audio") return mediaElements;
+      if (selector === "video, audio") return mediaElements.filter((el) => el.isConnected);
       return [];
     },
     addEventListener(type: string, fn: () => void, options?: { signal?: AbortSignal }) {
@@ -461,6 +469,105 @@ test("Round 3 controller: dispose() closes AudioContext cleanly when no media el
 
     ctrl.dispose();
     assert.equal(ctx.closed, true, "AudioContext must close when no connected media elements remain bound");
+  } finally {
+    env.restore();
+  }
+});
+
+test("Round 4 controller: SPA detach-then-reattach reconnects existing MediaElementAudioSourceNode without double-calling createMediaElementSource", () => {
+  const video = createFakeMediaElement({ src: "https://player.example/spa-video.mp4", paused: false });
+  const env = installFakeBrowserEnv([video]);
+
+  try {
+    const ctrl = new VolPitchTabController();
+
+    // 1. Engage Web Audio DSP (220% volume boost)
+    const initial = ctrl.applySettings({ ...cloneDefaultSettings(), volume: 220 });
+    assert.equal(env.audioCtxInstances.length, 1);
+    const ctx = env.audioCtxInstances[0];
+    const masterInput = ctx.gains[0];
+    assert.equal(ctx.mediaSources.length, 1);
+    const mediaSource = ctx.mediaSources[0];
+    assert.equal(mediaSource.connections.has(masterInput), true);
+    assert.equal(initial.attachedCount, 1);
+    assert.equal(initial.corsDegraded, false);
+
+    // 2. Simulate SPA reparenting (e.g. YouTube theater / mini-player switch): video briefly detaches from DOM
+    video.isConnected = false;
+    const whileDetached = ctrl.getStatus();
+    assert.equal(whileDetached.mediaCount, 0);
+    assert.equal(whileDetached.attachedCount, 0);
+    assert.equal(
+      mediaSource.connections.has(masterInput),
+      false,
+      "Detached media source must disconnect from masterInput while unmounted",
+    );
+
+    // Stray play event while detached must NOT reconnect unmounted node
+    video.dispatch("play");
+    assert.equal(mediaSource.connections.has(masterInput), false);
+
+    // 3. Video is re-inserted into DOM — must reconnect existing source WITHOUT calling createMediaElementSource again!
+    video.isConnected = true;
+    const afterReattach = ctrl.getStatus();
+    assert.equal(
+      ctx.mediaSources.length,
+      1,
+      "createMediaElementSource must NEVER be called twice for the same HTMLMediaElement",
+    );
+    assert.equal(
+      mediaSource.connections.has(masterInput),
+      true,
+      "Re-inserted media source must reconnect cleanly to masterInput so audio is never silenced",
+    );
+    assert.equal(afterReattach.mediaCount, 1);
+    assert.equal(afterReattach.attachedCount, 1);
+    assert.equal(afterReattach.corsDegraded, false, "Re-attached video must NOT be misflagged as corsDegraded");
+    assert.equal(afterReattach.corsDegradedCount, 0);
+
+    // 4. Second detach + synchronous play event right after re-insert also reconnects cleanly
+    video.isConnected = false;
+    ctrl.getStatus();
+    assert.equal(mediaSource.connections.has(masterInput), false);
+    video.isConnected = true;
+    video.dispatch("play");
+    assert.equal(mediaSource.connections.has(masterInput), true);
+    assert.equal(ctx.mediaSources.length, 1);
+
+    ctrl.dispose();
+  } finally {
+    env.restore();
+  }
+});
+
+test("Round 4 pitch-shifter: FourPhasePitchShifter enforces clamping invariant on out-of-range and non-finite inputs", () => {
+  const env = installFakeBrowserEnv([]);
+  try {
+    const FakeCtx = (globalThis as Record<string, any>).AudioContext;
+    const ctx = new FakeCtx();
+    const shifter = new FourPhasePitchShifter(ctx);
+
+    shifter.setPitch(99, -200);
+    assert.equal(shifter.isActive, true);
+    assert.equal(shifter.currentSemitones, 12);
+    assert.equal(shifter.currentCents, -50);
+
+    shifter.setPitch(-42.7, 135.4);
+    assert.equal(shifter.isActive, true);
+    assert.equal(shifter.currentSemitones, -12);
+    assert.equal(shifter.currentCents, 50);
+
+    shifter.setPitch(0.4, 24.6);
+    assert.equal(shifter.isActive, true);
+    assert.equal(shifter.currentSemitones, 0);
+    assert.equal(shifter.currentCents, 25);
+
+    shifter.setPitch(Number.NaN, Number.POSITIVE_INFINITY);
+    assert.equal(shifter.isActive, false);
+    assert.equal(shifter.currentSemitones, 0);
+    assert.equal(shifter.currentCents, 0);
+
+    shifter.dispose();
   } finally {
     env.restore();
   }

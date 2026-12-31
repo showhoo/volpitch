@@ -613,6 +613,31 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
     assert.equal(initialState.state.status.corsDegraded, false);
     assert.equal(initialState.state.status.pitchActive, false, "Pitch bypass should start at 0st");
 
+    // Round 4 VU Readout Honesty: playing audio in lazy passthrough MUST show "Direct" / "直通" (NOT "Silent" / "静音")!
+    let directMeter: { text: string; mode: string; lang: string } | null = null;
+    for (let i = 0; i < 25; i++) {
+      directMeter = await popupCdp.evaluate<{ text: string; mode: string; lang: string }>(
+        `({
+          text: document.getElementById("meter-db")?.textContent || "",
+          mode: document.getElementById("meter-db")?.dataset?.mode || "",
+          lang: document.documentElement.lang || ""
+        })`,
+        false,
+      );
+      if (directMeter?.mode === "direct") break;
+      await sleep(100);
+    }
+    assert.equal(
+      directMeter?.mode,
+      "direct",
+      `Expected VU meter mode="direct" during lazy passthrough playback, got ${JSON.stringify(directMeter)}`,
+    );
+    assert.equal(
+      directMeter?.text,
+      directMeter?.lang === "zh-CN" ? "直通" : "Direct",
+      `Expected Direct/直通 VU readout instead of Silent, got ${JSON.stringify(directMeter)}`,
+    );
+
     // Verify live EN <-> zh-CN switch, 3-state theme cycle, ZERO Chrome 600px overflow,
     // ZERO horizontal overflow at 380px & 340px, and ZERO truncated preset labels in both locales!
     const measurePopupLayout = async (viewportWidth: number, targetLang: "en" | "zh-CN") => {
@@ -626,6 +651,8 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
       return popupCdp!.evaluate<{
         lang: string;
         title: string;
+        meterText: string;
+        meterMode: string;
         scrollHeight: number;
         scrollHeightWithBanner: number;
         scrollWidth: number;
@@ -679,6 +706,8 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
           return {
             lang: document.documentElement.lang,
             title: document.getElementById("brand-title")?.textContent || "",
+            meterText: document.getElementById("meter-db")?.textContent || "",
+            meterMode: document.getElementById("meter-db")?.dataset?.mode || "",
             scrollHeight: intrinsicHeight,
             scrollHeightWithBanner,
             scrollWidth: document.documentElement.scrollWidth,
@@ -692,9 +721,11 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
 
     const layout380En = await measurePopupLayout(380, "en");
     assert.equal(layout380En.title, "VolPitch");
+    assert.equal(layout380En.meterMode, "direct");
+    assert.equal(layout380En.meterText, "Direct");
     assert.ok(
-      layout380En.scrollHeight <= 575 && layout380En.scrollHeightWithBanner <= 575,
-      `Idle EN popup at 380px exceeded 575px ceiling: scrollHeight=${layout380En.scrollHeight}px, withBanner=${layout380En.scrollHeightWithBanner}px`,
+      layout380En.scrollHeight <= 485 && layout380En.scrollHeightWithBanner <= 575,
+      `Idle EN popup at 380px exceeded ceiling (485px idle / 575px with banner): scrollHeight=${layout380En.scrollHeight}px, withBanner=${layout380En.scrollHeightWithBanner}px`,
     );
     assert.ok(
       layout380En.scrollWidth <= 380,
@@ -708,9 +739,11 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
 
     const layout380Zh = await measurePopupLayout(380, "zh-CN");
     assert.equal(layout380Zh.title, "VolPitch 音扬");
+    assert.equal(layout380Zh.meterMode, "direct");
+    assert.equal(layout380Zh.meterText, "直通");
     assert.ok(
-      layout380Zh.scrollHeight <= 575 && layout380Zh.scrollHeightWithBanner <= 575,
-      `Idle zh-CN popup at 380px exceeded 575px ceiling: scrollHeight=${layout380Zh.scrollHeight}px, withBanner=${layout380Zh.scrollHeightWithBanner}px`,
+      layout380Zh.scrollHeight <= 485 && layout380Zh.scrollHeightWithBanner <= 575,
+      `Idle zh-CN popup at 380px exceeded ceiling (485px idle / 575px with banner): scrollHeight=${layout380Zh.scrollHeight}px, withBanner=${layout380Zh.scrollHeightWithBanner}px`,
     );
     console.log(
       `[CDP Layout Audit] EN 380px: ${layout380En.scrollHeight}px (with banner: ${layout380En.scrollHeightWithBanner}px) | zh-CN 380px: ${layout380Zh.scrollHeight}px (with banner: ${layout380Zh.scrollHeightWithBanner}px)`,
@@ -813,6 +846,29 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
       boosted.state.status.audioContextState,
       "running",
       "AudioContext must transition from uninitialized to running while WAV audio plays",
+    );
+
+    // Round 4 VU Readout transition: once DSP volume boost engages, meter switches from "Direct" to live active dB / CLIP!
+    let activeMeter: { text: string; mode: string } | null = null;
+    for (let i = 0; i < 25; i++) {
+      activeMeter = await popupCdp.evaluate<{ text: string; mode: string }>(
+        `({
+          text: document.getElementById("meter-db")?.textContent || "",
+          mode: document.getElementById("meter-db")?.dataset?.mode || ""
+        })`,
+        false,
+      );
+      if (activeMeter?.mode === "active" || activeMeter?.mode === "clip") break;
+      await sleep(100);
+    }
+    assert.ok(
+      activeMeter?.mode === "active" || activeMeter?.mode === "clip",
+      `Expected live active/clip VU meter after engaging 300% boost, got ${JSON.stringify(activeMeter)}`,
+    );
+    assert.match(
+      activeMeter!.text,
+      /^(?:-?\d+\.\d dB|CLIP)$/,
+      `Expected live dB or CLIP readout once DSP engaged, got ${JSON.stringify(activeMeter)}`,
     );
 
     // Verify directly on the fixture page DOM that <audio> has playbackRate === 1.5 & preservesPitch === true

@@ -24,8 +24,10 @@ import {
   cycleThemePreference,
   detectDefaultLanguage,
   formatThemeButtonLabel,
+  formatVuMeterReadout,
   presetLabel,
   requestHostPermissionsSync,
+  resolveVolumeDisplay,
   sendRuntimeMessage,
   uiText,
 } from "../shared/platform.js";
@@ -226,6 +228,7 @@ class VolPitchPopupApp {
       this.renderLocalizedChrome();
       this.renderControls();
       this.renderAudioTabs();
+      this.drawVuMeter();
       await saveUiPreferences(this.prefs);
     });
 
@@ -248,14 +251,16 @@ class VolPitchPopupApp {
     });
 
     this.volumeSlider.addEventListener("input", () => {
-      const vol = clampVolume(Number(this.volumeSlider.value));
+      const rawVol = clampVolume(Number(this.volumeSlider.value));
+      const vol = this.status.corsDegraded ? Math.min(100, rawVol) : rawVol;
       this.updateSettings({ volume: vol, muted: vol === 0, presetId: "custom" }, false);
     });
 
     this.volumeQuickRow.addEventListener("click", (ev) => {
       const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button[data-vol]");
-      if (!btn) return;
-      const vol = clampVolume(Number(btn.dataset.vol));
+      if (!btn || btn.disabled) return;
+      const rawVol = clampVolume(Number(btn.dataset.vol));
+      const vol = this.status.corsDegraded ? Math.min(100, rawVol) : rawVol;
       this.updateSettings({ volume: vol, muted: false, presetId: "custom" }, true);
     });
 
@@ -367,6 +372,7 @@ class VolPitchPopupApp {
       if (!this.hostname || this.tabId < 0) return;
       const remember = this.chkRememberSite.checked;
       this.rememberSite = remember;
+      await this.flushPendingSettings();
       await sendRuntimeMessage({
         type: "VOLPITCH_BG_SET_SITE_REMEMBER",
         tabId: this.tabId,
@@ -400,7 +406,11 @@ class VolPitchPopupApp {
       } else if ((ev.key === "ArrowUp" || ev.key === "ArrowDown") && this.supported && !this.hostPermissionMissing) {
         ev.preventDefault();
         const delta = ev.key === "ArrowUp" ? 10 : -10;
-        const nextVol = clampVolume(this.settings.volume + delta);
+        const baseVol = this.status.corsDegraded
+          ? Math.min(100, this.settings.volume)
+          : this.settings.volume;
+        const rawNext = clampVolume(baseVol + delta);
+        const nextVol = this.status.corsDegraded ? Math.min(100, rawNext) : rawNext;
         this.updateSettings({ volume: nextVol, muted: nextVol === 0, presetId: "custom" }, true);
       }
     });
@@ -481,9 +491,7 @@ class VolPitchPopupApp {
         on: {
           click: () => {
             const next = applyPreset(id);
-            this.settings = next;
-            this.renderControls();
-            void this.pushSettingsNow();
+            this.updateSettings(next, true);
           },
         },
       });
@@ -519,14 +527,20 @@ class VolPitchPopupApp {
     }
 
     // Volume
+    const volDisplay = resolveVolumeDisplay(
+      this.settings.volume,
+      this.settings.muted,
+      dspBlockedByCors,
+    );
     this.volumeSlider.disabled = disabled;
-    this.volumeSlider.value = String(this.settings.volume);
-    const volText = this.settings.muted ? this.t("mute") : `${this.settings.volume}%`;
+    this.volumeSlider.max = volDisplay.sliderMax;
+    this.volumeSlider.value = String(volDisplay.effectiveVolume);
+    const volText = this.settings.muted ? this.t("mute") : `${volDisplay.effectiveVolume}%`;
     syncSliderCssVars(this.volumeSlider, volText);
-    this.volumeSlider.dataset.boost = this.settings.volume > 200 ? "high" : "normal";
+    this.volumeSlider.dataset.boost = volDisplay.boost;
     this.volumeReadout.textContent = volText;
-    this.volumeReadout.dataset.boost = this.settings.volume > 200 ? "high" : "normal";
-    this.volumeReadout.dataset.muted = String(this.settings.muted || this.settings.volume === 0);
+    this.volumeReadout.dataset.boost = volDisplay.boost;
+    this.volumeReadout.dataset.muted = String(volDisplay.isMutedVisual);
 
     this.muteBtn.disabled = disabled;
     this.muteBtn.setAttribute("aria-pressed", String(this.settings.muted));
@@ -537,7 +551,7 @@ class VolPitchPopupApp {
       btn.disabled = disabled || (dspBlockedByCors && volVal > 100);
       btn.setAttribute(
         "aria-pressed",
-        String(!this.settings.muted && volVal === this.settings.volume),
+        String(!this.settings.muted && volVal === volDisplay.effectiveVolume),
       );
     }
 
@@ -706,6 +720,7 @@ class VolPitchPopupApp {
           title: tab.title,
           on: {
             click: async () => {
+              await this.flushPendingSettings();
               await sendRuntimeMessage({ type: "VOLPITCH_BG_FOCUS_TAB", tabId: tab.tabId });
               await this.refreshState(tab.tabId);
             },
@@ -777,9 +792,13 @@ class VolPitchPopupApp {
     ctx.clearRect(0, 0, w, h);
 
     const meter = this.status.meter;
+    const readout = formatVuMeterReadout(this.status, this.prefs.language);
     const level = Math.min(1, Math.max(0, meter.rms * 1.45));
 
-    if (meter.peak >= this.peakHold) {
+    if (readout.mode === "direct" || readout.mode === "standby") {
+      this.peakHold = 0;
+      this.peakHoldFrames = 0;
+    } else if (meter.peak >= this.peakHold) {
       this.peakHold = meter.peak;
       this.peakHoldFrames = 10;
     } else if (this.peakHoldFrames > 0) {
@@ -797,7 +816,12 @@ class VolPitchPopupApp {
     for (let i = 0; i < segments; i++) {
       const x = Math.round((gap + i * (segW + gap)) * 2) / 2;
       const frac = i / segments;
-      if (i < litCount) {
+      if (readout.mode === "direct") {
+        // Subtle calm passthrough bar indicating live untouched playback (DSP engages on adjust)
+        ctx.fillStyle = frac < 0.5 ? "rgba(99, 102, 241, 0.30)" : "rgba(56, 189, 248, 0.30)";
+      } else if (readout.mode === "standby") {
+        ctx.fillStyle = "rgba(245, 158, 11, 0.28)";
+      } else if (i < litCount) {
         if (frac > 0.86) ctx.fillStyle = "#F43F5E";
         else if (frac > 0.68) ctx.fillStyle = "#F59E0B";
         else if (frac > 0.4) ctx.fillStyle = "#38BDF8";
@@ -817,15 +841,16 @@ class VolPitchPopupApp {
       ctx.fillRect(px, 0, 2, h);
     }
 
-    if (meter.clipping) {
-      this.meterDb.textContent = this.t("meterClip");
-      this.meterDb.dataset.clip = "true";
-    } else if (!meter.active) {
-      this.meterDb.textContent = this.t("meterIdle");
-      this.meterDb.dataset.clip = "false";
-    } else {
-      this.meterDb.textContent = `${meter.db.toFixed(1)} dB`;
-      this.meterDb.dataset.clip = "false";
+    this.meterDb.textContent = readout.text;
+    this.meterDb.dataset.clip = String(readout.clip);
+    this.meterDb.dataset.mode = readout.mode;
+  }
+
+  private async flushPendingSettings(): Promise<void> {
+    if (this.pushDebounceTimer !== null) {
+      window.clearTimeout(this.pushDebounceTimer);
+      this.pushDebounceTimer = null;
+      await this.pushSettingsNow();
     }
   }
 

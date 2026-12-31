@@ -48,6 +48,7 @@ const g = globalThis as Record<string, any>;
 const ext: any = g.browser ?? g.chrome;
 
 const SESSION_TABS_KEY = "volpitch_tab_states_v1";
+export const POLL_RECOVER_COOLDOWN_MS = 1500;
 
 const memoryFallbackMap: Record<string, StoredTabSessionEntry> = {};
 const sessionWriteQueue = createSerialQueue();
@@ -345,6 +346,121 @@ function enqueueResetTabAudio(tabId: number, tabUrl?: string): Promise<MediaStat
   return tabMutationQueue.enqueue(tabId, () => resetTabAudio(tabId, tabUrl));
 }
 
+export interface PollStatusRecoverDeps {
+  sendGetStatus: (tabId: number) => Promise<RuntimeResponse<MediaStatusSnapshot> | null>;
+  getTab: (tabId: number) => Promise<{ id?: number; url?: string } | null>;
+  hasHostAccess: (url: string | undefined) => Promise<boolean>;
+  ensureInjected: (tabId: number) => Promise<boolean>;
+  getStoredEntry: (tabId: number) => Promise<StoredTabSessionEntry | null>;
+  getProfile: (hostname: string) => Promise<{ settings: AudioSettings } | null>;
+  applySettings: (
+    tabId: number,
+    settings: AudioSettings,
+    tabUrl?: string,
+  ) => Promise<{ settings: AudioSettings; status: MediaStatusSnapshot }>;
+  clearStaleSession: (tabId: number) => Promise<void>;
+  enqueueTab: <T>(tabId: number, task: () => Promise<T>) => Promise<T>;
+  now?: () => number;
+  cooldownMs?: number;
+}
+
+export interface PollStatusRecoverer {
+  pollStatus: (tabId: number) => Promise<MediaStatusSnapshot>;
+  clearTab: (tabId: number) => void;
+}
+
+/**
+ * Polls live tab status and transparently recovers if the tab reloaded or navigated
+ * while the popup stayed open (guarded by a per-tab cooldown so navigation never spin-loops).
+ */
+export function createPollStatusRecoverer(deps: PollStatusRecoverDeps): PollStatusRecoverer {
+  const lastRecoverAttempt = new Map<number, number>();
+  const nowFn = deps.now ?? (() => Date.now());
+  const cooldownMs = deps.cooldownMs ?? POLL_RECOVER_COOLDOWN_MS;
+
+  return {
+    async pollStatus(tabId: number): Promise<MediaStatusSnapshot> {
+      const direct = await deps.sendGetStatus(tabId);
+      if (direct?.ok && direct.data) {
+        lastRecoverAttempt.delete(tabId);
+        return direct.data;
+      }
+
+      const now = nowFn();
+      const prevAttempt = lastRecoverAttempt.get(tabId);
+      if (prevAttempt !== undefined && now - prevAttempt < cooldownMs) {
+        return emptyStatus();
+      }
+      lastRecoverAttempt.set(tabId, now);
+
+      return deps.enqueueTab(tabId, async () => {
+        const retry = await deps.sendGetStatus(tabId);
+        if (retry?.ok && retry.data) {
+          lastRecoverAttempt.delete(tabId);
+          return retry.data;
+        }
+
+        const tab = await deps.getTab(tabId);
+        if (!tab || !isValidTabId(tab.id) || !isSupportedPageUrl(tab.url)) {
+          return emptyStatus();
+        }
+        if (!(await deps.hasHostAccess(tab.url))) {
+          return emptyStatus();
+        }
+
+        const injected = await deps.ensureInjected(tabId);
+        if (!injected) {
+          return emptyStatus();
+        }
+
+        const hostname = normalizeHostname(tab.url);
+        const stored = await deps.getStoredEntry(tabId);
+        const profile = hostname ? await deps.getProfile(hostname) : null;
+        const transition = classifyTabNavigationTransition({
+          previousHostname: stored?.hostname,
+          newHostname: hostname,
+          hasRememberedProfile: Boolean(profile),
+          hasActiveSession: Boolean(stored),
+        });
+
+        if (transition === "apply-profile" && profile) {
+          const applied = await deps.applySettings(tabId, profile.settings, tab.url);
+          return applied.status;
+        }
+        if (transition === "reapply-session" && stored) {
+          const applied = await deps.applySettings(tabId, stored.settings, tab.url);
+          return applied.status;
+        }
+        if (transition === "clear-stale") {
+          await deps.clearStaleSession(tabId);
+        }
+
+        const polled = await deps.sendGetStatus(tabId);
+        return polled?.ok && polled.data ? polled.data : emptyStatus();
+      });
+    },
+    clearTab(tabId: number): void {
+      lastRecoverAttempt.delete(tabId);
+    },
+  };
+}
+
+const pollStatusRecoverer = createPollStatusRecoverer({
+  sendGetStatus: (tabId) =>
+    sendMessageToTab<MediaStatusSnapshot>(tabId, { type: "VOLPITCH_GET_STATUS" }),
+  getTab: (tabId) => getTabByIdOrActive(tabId),
+  hasHostAccess: (url) => hasHostAccessForUrl(url),
+  ensureInjected: (tabId) => ensureControllerInjected(tabId),
+  getStoredEntry: (tabId) => getTabStoredEntry(tabId),
+  getProfile: (hostname) => getSiteProfile(hostname),
+  applySettings: (tabId, settings, tabUrl) => applySettingsToTab(tabId, settings, tabUrl),
+  clearStaleSession: async (tabId) => {
+    await deleteTabStoredEntry(tabId);
+    await updateTabBadge(tabId, cloneDefaultSettings(), createEmptyAbLoop());
+  },
+  enqueueTab: (tabId, task) => tabMutationQueue.enqueue(tabId, task),
+});
+
 async function handleGetTabState(requestedTabId?: number): Promise<TabFullStatePayload> {
   const tab = await getTabByIdOrActive(requestedTabId);
   if (!tab || !isValidTabId(tab.id)) {
@@ -458,6 +574,7 @@ ext?.tabs?.onUpdated?.addListener?.(
 
 ext?.tabs?.onRemoved?.addListener?.(async (tabId: number) => {
   if (!isValidTabId(tabId)) return;
+  pollStatusRecoverer.clearTab(tabId);
   await tabMutationQueue.enqueue(tabId, async () => {
     await deleteTabStoredEntry(tabId);
   });
@@ -596,10 +713,7 @@ ext?.runtime?.onMessage?.addListener?.(
               sendResponse({ ok: false, error: "Invalid tabId" });
               return;
             }
-            const res = await sendMessageToTab<MediaStatusSnapshot>(message.tabId, {
-              type: "VOLPITCH_GET_STATUS",
-            });
-            const status = res?.ok && res.data ? res.data : emptyStatus();
+            const status = await pollStatusRecoverer.pollStatus(message.tabId);
             sendResponse({ ok: true, data: status });
             return;
           }

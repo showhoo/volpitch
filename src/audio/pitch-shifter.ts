@@ -19,6 +19,8 @@ import {
   PITCH_MAX_DELAY_SEC,
   PITCH_PHASE_COUNT,
   PITCH_WINDOW_SEC,
+  clampCents,
+  clampSemitones,
   computePitchModulation,
   generatePitchModulationChannels,
   initAudioParam,
@@ -161,9 +163,11 @@ export class FourPhasePitchShifter {
   setPitch(semitones: number, cents: number): void {
     if (this.disposed) return;
 
+    const clampedSemitones = clampSemitones(semitones);
+    const clampedCents = clampCents(cents);
     const params = computePitchModulation(
-      semitones,
-      cents,
+      clampedSemitones,
+      clampedCents,
       this.ctx.sampleRate,
       PITCH_BUFFER_LENGTH,
       PITCH_WINDOW_SEC,
@@ -171,8 +175,8 @@ export class FourPhasePitchShifter {
     );
     const now = this.ctx.currentTime;
 
-    this.semitones = params.bypass ? 0 : Math.round(semitones);
-    this.cents = params.bypass ? 0 : Math.round(cents);
+    this.semitones = params.bypass ? 0 : clampedSemitones;
+    this.cents = params.bypass ? 0 : clampedCents;
 
     if (params.bypass) {
       this.active = false;

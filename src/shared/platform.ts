@@ -4,6 +4,7 @@
  */
 
 import type {
+  MediaStatusSnapshot,
   PresetId,
   RuntimeMessage,
   RuntimeResponse,
@@ -155,6 +156,8 @@ const UI_STRINGS: Record<VolPitchLanguage, Record<string, string>> = {
     noMediaDetected: "No audio or video playing yet — VolPitch attaches automatically on play.",
     corsWarning: "Protected cross-origin audio: speed & A–B loop stay active; boost/pitch paused so audio is never muted.",
     meterIdle: "Silent",
+    meterDirect: "Direct",
+    meterStandby: "Standby",
     meterClip: "CLIP",
     statusResetDone: "Reset to flat default.",
     statusSavedSite: "Saved for",
@@ -213,6 +216,8 @@ const UI_STRINGS: Record<VolPitchLanguage, Record<string, string>> = {
     noMediaDetected: "当前页暂未播放音视频，开始播放后音扬会自动接管。",
     corsWarning: "检测到受跨域限制的外链音频：倍速与 A-B 循环正常可用，暂停增益/变调以防静音。",
     meterIdle: "静音",
+    meterDirect: "直通",
+    meterStandby: "待激活",
     meterClip: "削波",
     statusResetDone: "已复位为原声直通。",
     statusSavedSite: "已记住站点：",
@@ -230,4 +235,64 @@ export function uiText(lang: VolPitchLanguage, key: string): string {
 
 export function presetLabel(lang: VolPitchLanguage, id: PresetId): string {
   return uiText(lang, `preset_${id}`);
+}
+
+export type VuMeterMode = "clip" | "active" | "direct" | "standby" | "idle";
+
+export interface VuMeterReadout {
+  mode: VuMeterMode;
+  text: string;
+  clip: boolean;
+}
+
+/**
+ * Resolves the honest VU meter label & visual mode so playing media in lazy zero-hijack
+ * passthrough or CORS-degraded mode clearly shows "Direct / 直通" instead of falsely showing "Silent / 静音".
+ */
+export function formatVuMeterReadout(
+  status: Pick<MediaStatusSnapshot, "meter" | "playing" | "audioContextState" | "corsDegraded">,
+  lang: VolPitchLanguage,
+): VuMeterReadout {
+  if (status.meter.clipping) {
+    return { mode: "clip", text: uiText(lang, "meterClip"), clip: true };
+  }
+  if (status.meter.active) {
+    return { mode: "active", text: `${status.meter.db.toFixed(1)} dB`, clip: false };
+  }
+  if (
+    status.playing &&
+    (status.audioContextState === "uninitialized" || status.corsDegraded)
+  ) {
+    return { mode: "direct", text: uiText(lang, "meterDirect"), clip: false };
+  }
+  if (status.playing && status.audioContextState === "suspended") {
+    return { mode: "standby", text: uiText(lang, "meterStandby"), clip: false };
+  }
+  return { mode: "idle", text: uiText(lang, "meterIdle"), clip: false };
+}
+
+export interface VolumeDisplayState {
+  sliderMax: string;
+  effectiveVolume: number;
+  boost: "high" | "normal";
+  isMutedVisual: boolean;
+}
+
+/**
+ * Resolves honest volume slider range and display values, capping at 100% when DSP boost
+ * is blocked by cross-origin CORS protection.
+ */
+export function resolveVolumeDisplay(
+  volume: number,
+  muted: boolean,
+  dspBlockedByCors: boolean,
+): VolumeDisplayState {
+  const safeVol = Number.isFinite(volume) ? Math.max(0, Math.min(600, Math.round(volume))) : 100;
+  const effectiveVolume = dspBlockedByCors ? Math.min(100, safeVol) : safeVol;
+  return {
+    sliderMax: dspBlockedByCors ? "100" : "600",
+    effectiveVolume,
+    boost: !dspBlockedByCors && effectiveVolume > 200 ? "high" : "normal",
+    isMutedVisual: muted || effectiveVolume === 0,
+  };
 }

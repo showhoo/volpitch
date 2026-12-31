@@ -35,6 +35,14 @@ import {
   type AudioParamLike,
 } from "../src/audio/dsp-math.js";
 import {
+  POLL_RECOVER_COOLDOWN_MS,
+  createPollStatusRecoverer,
+} from "../src/background/background.js";
+import {
+  formatVuMeterReadout,
+  resolveVolumeDisplay,
+} from "../src/shared/platform.js";
+import {
   SOUND_PRESETS,
   applyPreset,
   cloneDefaultSettings,
@@ -54,7 +62,13 @@ import {
   removeTabFromSessionMap,
   serializeSiteProfilesMap,
 } from "../src/shared/storage.js";
-import type { AbLoopState, PresetId, SiteProfile } from "../src/shared/types.js";
+import type {
+  AbLoopState,
+  AudioSettings,
+  MediaStatusSnapshot,
+  PresetId,
+  SiteProfile,
+} from "../src/shared/types.js";
 
 test("semitonesAndCentsToRatio computes exact equal-temperament ratios and clamps bounds", () => {
   assert.equal(semitonesAndCentsToRatio(0, 0), 1.0);
@@ -755,4 +769,291 @@ test("Round 3 regression: serial and keyed queues prevent concurrent storage/tab
   assert.equal(tabVol, 175);
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(keyed.activeKeyCount, 0, "Drained tab keys must be pruned to prevent memory leaks");
+});
+
+test("Round 4 regression: formatVuMeterReadout distinguishes clip, active dB, direct passthrough, standby, and silent in EN & zh-CN", () => {
+  const baseMeter = { rms: 0, peak: 0, db: -60, clipping: false, active: false };
+
+  // 1. Clipping takes top priority
+  assert.deepEqual(
+    formatVuMeterReadout(
+      {
+        meter: { rms: 0.92, peak: 0.99, db: -0.7, clipping: true, active: true },
+        playing: true,
+        audioContextState: "running",
+        corsDegraded: false,
+      },
+      "en",
+    ),
+    { mode: "clip", text: "CLIP", clip: true },
+  );
+  assert.deepEqual(
+    formatVuMeterReadout(
+      {
+        meter: { rms: 0.92, peak: 0.99, db: -0.7, clipping: true, active: true },
+        playing: true,
+        audioContextState: "running",
+        corsDegraded: false,
+      },
+      "zh-CN",
+    ),
+    { mode: "clip", text: "削波", clip: true },
+  );
+
+  // 2. Active Web Audio meter shows dB
+  assert.deepEqual(
+    formatVuMeterReadout(
+      {
+        meter: { rms: 0.25, peak: 0.4, db: -12.0, clipping: false, active: true },
+        playing: true,
+        audioContextState: "running",
+        corsDegraded: false,
+      },
+      "en",
+    ),
+    { mode: "active", text: "-12.0 dB", clip: false },
+  );
+
+  // 3. Playing in lazy zero-hijack passthrough -> Direct / 直通 (NEVER Silent!)
+  assert.deepEqual(
+    formatVuMeterReadout(
+      {
+        meter: baseMeter,
+        playing: true,
+        audioContextState: "uninitialized",
+        corsDegraded: false,
+      },
+      "en",
+    ),
+    { mode: "direct", text: "Direct", clip: false },
+  );
+  assert.deepEqual(
+    formatVuMeterReadout(
+      {
+        meter: baseMeter,
+        playing: true,
+        audioContextState: "uninitialized",
+        corsDegraded: false,
+      },
+      "zh-CN",
+    ),
+    { mode: "direct", text: "直通", clip: false },
+  );
+
+  // 4. Playing in CORS-degraded tab -> Direct / 直通
+  assert.deepEqual(
+    formatVuMeterReadout(
+      {
+        meter: baseMeter,
+        playing: true,
+        audioContextState: "running",
+        corsDegraded: true,
+      },
+      "en",
+    ),
+    { mode: "direct", text: "Direct", clip: false },
+  );
+
+  // 5. Playing while AudioContext suspended -> Standby / 待激活
+  assert.deepEqual(
+    formatVuMeterReadout(
+      {
+        meter: baseMeter,
+        playing: true,
+        audioContextState: "suspended",
+        corsDegraded: false,
+      },
+      "en",
+    ),
+    { mode: "standby", text: "Standby", clip: false },
+  );
+  assert.deepEqual(
+    formatVuMeterReadout(
+      {
+        meter: baseMeter,
+        playing: true,
+        audioContextState: "suspended",
+        corsDegraded: false,
+      },
+      "zh-CN",
+    ),
+    { mode: "standby", text: "待激活", clip: false },
+  );
+
+  // 6. Paused / truly silent -> Silent / 静音
+  assert.deepEqual(
+    formatVuMeterReadout(
+      {
+        meter: baseMeter,
+        playing: false,
+        audioContextState: "uninitialized",
+        corsDegraded: false,
+      },
+      "en",
+    ),
+    { mode: "idle", text: "Silent", clip: false },
+  );
+  assert.deepEqual(
+    formatVuMeterReadout(
+      {
+        meter: baseMeter,
+        playing: true,
+        audioContextState: "running",
+        corsDegraded: false,
+      },
+      "zh-CN",
+    ),
+    { mode: "idle", text: "静音", clip: false },
+  );
+});
+
+test("Round 4 regression: resolveVolumeDisplay honestly caps slider range and readout to 100% when CORS-degraded", () => {
+  assert.deepEqual(resolveVolumeDisplay(600, false, true), {
+    sliderMax: "100",
+    effectiveVolume: 100,
+    boost: "normal",
+    isMutedVisual: false,
+  });
+  assert.deepEqual(resolveVolumeDisplay(65, false, true), {
+    sliderMax: "100",
+    effectiveVolume: 65,
+    boost: "normal",
+    isMutedVisual: false,
+  });
+  assert.deepEqual(resolveVolumeDisplay(0, false, true), {
+    sliderMax: "100",
+    effectiveVolume: 0,
+    boost: "normal",
+    isMutedVisual: true,
+  });
+  assert.deepEqual(resolveVolumeDisplay(350, false, false), {
+    sliderMax: "600",
+    effectiveVolume: 350,
+    boost: "high",
+    isMutedVisual: false,
+  });
+  assert.deepEqual(resolveVolumeDisplay(150, true, false), {
+    sliderMax: "600",
+    effectiveVolume: 150,
+    boost: "normal",
+    isMutedVisual: true,
+  });
+});
+
+test("Round 4 regression: VOLPITCH_BG_POLL_STATUS recoverer re-injects and restores settings after tab reload with cooldown guard", async () => {
+  const queue = createKeyedSerialQueue<number>();
+  let clockMs = 10_000;
+  let controllerAlive = false;
+  let injectShouldSucceed = true;
+  let injectCalls = 0;
+  let clearedStaleCount = 0;
+  const appliedHistory: Array<{ tabId: number; settings: AudioSettings; url?: string }> = [];
+
+  let currentTabUrl = "https://www.youtube.com/watch?v=abc";
+  let storedEntry: {
+    settings: AudioSettings;
+    abLoop: AbLoopState;
+    hostname: string | null;
+    updatedAt: number;
+  } | null = {
+    settings: { ...cloneDefaultSettings(), volume: 240, semitones: 2 },
+    abLoop: createEmptyAbLoop(),
+    hostname: "www.youtube.com",
+    updatedAt: 1,
+  };
+  let siteProfiles: Record<string, { settings: AudioSettings }> = {};
+
+  const makeLiveStatus = (attached: number, ctxState: string): MediaStatusSnapshot => ({
+    mediaCount: 1,
+    attachedCount: attached,
+    corsDegradedCount: 0,
+    corsDegraded: false,
+    playing: true,
+    isLiveStream: false,
+    currentTime: 12.5,
+    duration: 180,
+    audioContextState: ctxState,
+    pitchActive: attached > 0,
+    abLoop: createEmptyAbLoop(),
+    meter: { rms: 0, peak: 0, db: -60, clipping: false, active: false },
+  });
+
+  const recoverer = createPollStatusRecoverer({
+    sendGetStatus: async () =>
+      controllerAlive ? { ok: true, data: makeLiveStatus(0, "uninitialized") } : null,
+    getTab: async (tabId) => ({ id: tabId, url: currentTabUrl }),
+    hasHostAccess: async () => true,
+    ensureInjected: async () => {
+      injectCalls += 1;
+      if (!injectShouldSucceed) return false;
+      controllerAlive = true;
+      return true;
+    },
+    getStoredEntry: async () => storedEntry,
+    getProfile: async (host) => siteProfiles[host] ?? null,
+    applySettings: async (tabId, settings, tabUrl) => {
+      appliedHistory.push({ tabId, settings, url: tabUrl });
+      return { settings, status: makeLiveStatus(1, "running") };
+    },
+    clearStaleSession: async () => {
+      clearedStaleCount += 1;
+      storedEntry = null;
+    },
+    enqueueTab: (tabId, task) => queue.enqueue(tabId, task),
+    now: () => clockMs,
+  });
+
+  // 1. Simulated tab reload while popup stays open -> recovers controller & re-applies 240% / +2st!
+  const recovered = await recoverer.pollStatus(7);
+  assert.equal(injectCalls, 1);
+  assert.equal(appliedHistory.length, 1);
+  assert.equal(appliedHistory[0]!.settings.volume, 240);
+  assert.equal(appliedHistory[0]!.settings.semitones, 2);
+  assert.equal(recovered.mediaCount, 1);
+  assert.equal(recovered.attachedCount, 1);
+  assert.equal(recovered.audioContextState, "running");
+
+  // 2. Subsequent poll hits fast path without re-injecting and clears cooldown
+  const fastPoll = await recoverer.pollStatus(7);
+  assert.equal(injectCalls, 1);
+  assert.equal(fastPoll.mediaCount, 1);
+
+  // 3. Simulated mid-navigation failure respects 1500ms per-tab cooldown (no spin-loop!)
+  controllerAlive = false;
+  injectShouldSucceed = false;
+  const failedAttempt = await recoverer.pollStatus(7);
+  assert.equal(injectCalls, 2);
+  assert.equal(failedAttempt.mediaCount, 0);
+
+  clockMs += 200; // within 1500ms cooldown
+  const throttled = await recoverer.pollStatus(7);
+  assert.equal(injectCalls, 2, "Poll within cooldown must NOT retry injection");
+  assert.equal(throttled.mediaCount, 0);
+
+  // 4. After cooldown elapses, cross-origin navigation to remembered site applies site profile
+  clockMs += POLL_RECOVER_COOLDOWN_MS;
+  injectShouldSucceed = true;
+  currentTabUrl = "https://music.example.com/track/9";
+  siteProfiles = {
+    "music.example.com": { settings: { ...cloneDefaultSettings(), volume: 180 } },
+  };
+  const profileRecovered = await recoverer.pollStatus(7);
+  assert.equal(injectCalls, 3);
+  assert.equal(appliedHistory.length, 2);
+  assert.equal(appliedHistory[1]!.settings.volume, 180);
+  assert.equal(profileRecovered.mediaCount, 1);
+
+  // 5. Cross-origin navigation to unremembered site clears stale session & returns live lazy status
+  await recoverer.pollStatus(7); // fast-path clears cooldown
+  controllerAlive = false;
+  currentTabUrl = "https://unremembered.example.org/video";
+  siteProfiles = {};
+  const staleCleared = await recoverer.pollStatus(7);
+  assert.equal(clearedStaleCount, 1);
+  assert.equal(appliedHistory.length, 2, "Flat unremembered page must NOT force applySettings");
+  assert.equal(staleCleared.mediaCount, 1);
+  assert.equal(staleCleared.audioContextState, "uninitialized");
+
+  // 6. clearTab clears cooldown state cleanly
+  recoverer.clearTab(7);
 });

@@ -32,13 +32,15 @@
   --indigo-soft-light: rgba(79, 70, 229, 0.1);
   --indigo-soft-dark: rgba(99, 102, 241, 0.2);
 
-  --cyan-light: #0284c7;
+  --cyan-light: #0369a1;
   --cyan-dark: #38bdf8;
-  --cyan-soft-light: rgba(2, 132, 199, 0.11);
+  --cyan-soft-light: rgba(3, 105, 161, 0.11);
   --cyan-soft-dark: rgba(56, 189, 248, 0.18);
 
   --amber-light: #d97706;
   --amber-dark: #f59e0b;
+  --amber-text-light: #b45309;
+  --amber-text-dark: #f59e0b;
   --amber-soft-light: rgba(217, 119, 6, 0.12);
   --amber-soft-dark: rgba(245, 158, 11, 0.18);
 
@@ -61,6 +63,7 @@
   --color-cyan: var(--cyan-light);
   --color-cyan-soft: var(--cyan-soft-light);
   --color-amber: var(--amber-light);
+  --color-amber-text: var(--amber-text-light);
   --color-amber-soft: var(--amber-soft-light);
   --color-danger: var(--danger-light);
   --slider-track: var(--track-light);
@@ -86,6 +89,7 @@
     --color-cyan: var(--cyan-dark);
     --color-cyan-soft: var(--cyan-soft-dark);
     --color-amber: var(--amber-dark);
+    --color-amber-text: var(--amber-text-dark);
     --color-amber-soft: var(--amber-soft-dark);
     --color-danger: var(--danger-dark);
     --slider-track: var(--track-dark);
@@ -107,6 +111,7 @@
     --color-cyan: light-dark(var(--cyan-light), var(--cyan-dark));
     --color-cyan-soft: light-dark(var(--cyan-soft-light), var(--cyan-soft-dark));
     --color-amber: light-dark(var(--amber-light), var(--amber-dark));
+    --color-amber-text: light-dark(var(--amber-text-light), var(--amber-text-dark));
     --color-amber-soft: light-dark(var(--amber-soft-light), var(--amber-soft-dark));
     --color-danger: light-dark(var(--danger-light), var(--danger-dark));
     --slider-track: light-dark(var(--track-light), var(--track-dark));
@@ -128,6 +133,7 @@
   --color-cyan: var(--cyan-light);
   --color-cyan-soft: var(--cyan-soft-light);
   --color-amber: var(--amber-light);
+  --color-amber-text: var(--amber-text-light);
   --color-amber-soft: var(--amber-soft-light);
   --color-danger: var(--danger-light);
   --slider-track: var(--track-light);
@@ -148,6 +154,7 @@
   --color-cyan: var(--cyan-dark);
   --color-cyan-soft: var(--cyan-soft-dark);
   --color-amber: var(--amber-dark);
+  --color-amber-text: var(--amber-text-dark);
   --color-amber-soft: var(--amber-soft-dark);
   --color-danger: var(--danger-dark);
   --slider-track: var(--track-dark);
@@ -306,6 +313,7 @@ body.popup-body {
 
 .vu-canvas {
   flex: 1;
+  min-width: 0;
   height: 9px;
   width: 100%;
   border-radius: 999px;
@@ -315,12 +323,22 @@ body.popup-body {
 }
 
 .meter-db {
-  min-width: 48px;
+  min-width: 54px;
+  flex-shrink: 0;
+  white-space: nowrap;
   text-align: right;
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 600;
   color: var(--text-secondary);
+}
+
+.meter-db[data-mode="direct"] {
+  color: var(--color-cyan);
+}
+
+.meter-db[data-mode="standby"] {
+  color: var(--color-amber-text);
 }
 
 .meter-db[data-clip="true"] {
@@ -363,7 +381,7 @@ body.popup-body {
 }
 
 .readout[data-boost="high"] {
-  color: var(--color-amber);
+  color: var(--color-amber-text);
 }
 
 .readout[data-muted="true"] {
@@ -971,6 +989,10 @@ input[type="range"].vp-slider:disabled {
     flex-direction: column;
     align-items: stretch;
     gap: 4px;
+  }
+  .ab-btn-grid .btn-xs {
+    padding: 2px 3px;
+    font-size: 10px;
   }
   .hostname-pill {
     max-width: 82px;

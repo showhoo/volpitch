@@ -56,6 +56,7 @@ import type {
 interface AttachedMediaRecord {
   source: MediaElementAudioSourceNode;
   ctx: AudioContext;
+  connectedToMaster: boolean;
 }
 
 interface MediaElementCompat extends HTMLMediaElement {
@@ -272,13 +273,13 @@ export class VolPitchTabController {
     for (const el of Array.from(this.trackedElements)) {
       if (!el.isConnected) {
         const attached = this.attachedMap.get(el);
-        if (attached) {
+        if (attached?.connectedToMaster) {
           try {
             attached.source.disconnect();
           } catch {
             // ignore disconnect failure on already-unmounted node
           }
-          this.attachedMap.delete(el);
+          attached.connectedToMaster = false;
         }
         this.corsSafeSet.delete(el);
         this.corsDegradedSet.delete(el);
@@ -304,6 +305,7 @@ export class VolPitchTabController {
     }
 
     for (const el of found) {
+      if (!el.isConnected) continue;
       this.trackedElements.add(el);
       this.bindElementLifecycle(el);
       this.classifyOrAttachElement(el, shouldAttachWebAudio);
@@ -328,7 +330,8 @@ export class VolPitchTabController {
 
     const { signal } = this.listenerAbort;
     const onMediaReady = () => {
-      if (this.disposed) return;
+      if (this.disposed || !el.isConnected) return;
+      this.trackedElements.add(el);
       const shouldAttach = this.graphEngaged || needsWebAudioProcessing(this.settings);
       if (shouldAttach) {
         this.graphEngaged = true;
@@ -371,9 +374,21 @@ export class VolPitchTabController {
   }
 
   private classifyOrAttachElement(el: HTMLMediaElement, shouldAttachWebAudio: boolean): void {
-    if (this.attachedMap.has(el)) {
+    const existing = this.attachedMap.get(el);
+    if (existing) {
+      if (!existing.connectedToMaster && this.masterInput && existing.ctx === this.ctx) {
+        try {
+          existing.source.connect(this.masterInput);
+          existing.connectedToMaster = true;
+        } catch {
+          // ignore reconnect failure if AudioContext was closed externally
+        }
+      }
       this.corsSafeSet.add(el);
       this.corsDegradedSet.delete(el);
+      if (existing.connectedToMaster && !el.paused) {
+        this.resumeContextIfNeeded();
+      }
       return;
     }
 
@@ -424,7 +439,7 @@ export class VolPitchTabController {
     try {
       const source = ctx.createMediaElementSource(el);
       source.connect(this.masterInput);
-      this.attachedMap.set(el, { source, ctx });
+      this.attachedMap.set(el, { source, ctx, connectedToMaster: true });
       this.syncGraphToSettings();
       if (!el.paused) {
         this.resumeContextIfNeeded();
@@ -684,7 +699,8 @@ export class VolPitchTabController {
     let eligibleSafeCount = 0;
     let corsDegradedCount = 0;
     for (const el of this.trackedElements) {
-      if (this.attachedMap.has(el)) {
+      const attached = this.attachedMap.get(el);
+      if (attached?.connectedToMaster) {
         attachedCount++;
         eligibleSafeCount++;
       } else if (this.corsSafeSet.has(el)) {
@@ -749,7 +765,7 @@ export class VolPitchTabController {
 
     let hasBoundConnectedMedia = false;
     for (const el of this.trackedElements) {
-      if (el.isConnected && this.attachedMap.has(el)) {
+      if (el.isConnected && Boolean(this.attachedMap.get(el)?.connectedToMaster)) {
         hasBoundConnectedMedia = true;
         break;
       }
