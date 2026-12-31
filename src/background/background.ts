@@ -22,6 +22,8 @@ import {
 } from "../shared/presets.js";
 import {
   classifyTabNavigationTransition,
+  createKeyedSerialQueue,
+  createSerialQueue,
   getSiteProfile,
   isSupportedPageUrl,
   isTrustedRuntimeSender,
@@ -48,6 +50,8 @@ const ext: any = g.browser ?? g.chrome;
 const SESSION_TABS_KEY = "volpitch_tab_states_v1";
 
 const memoryFallbackMap: Record<string, StoredTabSessionEntry> = {};
+const sessionWriteQueue = createSerialQueue();
+const tabMutationQueue = createKeyedSerialQueue<number>();
 
 function isValidTabId(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
@@ -118,28 +122,32 @@ async function setTabStoredEntry(
   abLoop: AbLoopState,
   hostname?: string | null,
 ): Promise<void> {
-  const map = await readSessionMap();
-  const clean = sanitizeAudioSettings(settings);
-  if (isDefaultAudioSettings(clean, abLoop)) {
-    const pruned = removeTabFromSessionMap(map, tabId);
-    await writeSessionMap(pruned);
-    return;
-  }
-  map[String(tabId)] = {
-    settings: clean,
-    abLoop,
-    hostname: hostname ?? map[String(tabId)]?.hostname ?? null,
-    updatedAt: Date.now(),
-  };
-  await writeSessionMap(map);
+  return sessionWriteQueue.enqueue(async () => {
+    const map = await readSessionMap();
+    const clean = sanitizeAudioSettings(settings);
+    if (isDefaultAudioSettings(clean, abLoop)) {
+      const pruned = removeTabFromSessionMap(map, tabId);
+      await writeSessionMap(pruned);
+      return;
+    }
+    map[String(tabId)] = {
+      settings: clean,
+      abLoop,
+      hostname: hostname ?? map[String(tabId)]?.hostname ?? null,
+      updatedAt: Date.now(),
+    };
+    await writeSessionMap(map);
+  });
 }
 
 async function deleteTabStoredEntry(tabId: number): Promise<void> {
-  const map = await readSessionMap();
-  if (String(tabId) in map) {
-    const pruned = removeTabFromSessionMap(map, tabId);
-    await writeSessionMap(pruned);
-  }
+  return sessionWriteQueue.enqueue(async () => {
+    const map = await readSessionMap();
+    if (String(tabId) in map) {
+      const pruned = removeTabFromSessionMap(map, tabId);
+      await writeSessionMap(pruned);
+    }
+  });
 }
 
 async function hasHostAccessForUrl(url: string | undefined): Promise<boolean> {
@@ -299,6 +307,14 @@ async function applySettingsToTab(
   return { settings, status };
 }
 
+function enqueueApplySettingsToTab(
+  tabId: number,
+  rawSettings: AudioSettings,
+  tabUrl?: string,
+): Promise<{ settings: AudioSettings; status: MediaStatusSnapshot }> {
+  return tabMutationQueue.enqueue(tabId, () => applySettingsToTab(tabId, rawSettings, tabUrl));
+}
+
 async function resetTabAudio(tabId: number, tabUrl?: string): Promise<MediaStatusSnapshot> {
   const defaults = cloneDefaultSettings();
   let status = emptyStatus();
@@ -323,6 +339,10 @@ async function resetTabAudio(tabId: number, tabUrl?: string): Promise<MediaStatu
   }
 
   return status;
+}
+
+function enqueueResetTabAudio(tabId: number, tabUrl?: string): Promise<MediaStatusSnapshot> {
+  return tabMutationQueue.enqueue(tabId, () => resetTabAudio(tabId, tabUrl));
 }
 
 async function handleGetTabState(requestedTabId?: number): Promise<TabFullStatePayload> {
@@ -360,6 +380,9 @@ async function handleGetTabState(requestedTabId?: number): Promise<TabFullStateP
           settings,
         });
         if (applied?.ok && applied.data) status = applied.data;
+        if (!stored) {
+          await setTabStoredEntry(tabId, settings, status.abLoop, hostname);
+        }
       } else {
         const polled = await sendMessageToTab<MediaStatusSnapshot>(tabId, {
           type: "VOLPITCH_GET_STATUS",
@@ -397,43 +420,47 @@ ext?.tabs?.onUpdated?.addListener?.(
     const isUrlChange = typeof changeInfo?.url === "string";
     if (!isComplete && !isUrlChange) return;
 
-    const currentUrl = changeInfo?.url ?? tab?.url;
-    const host = normalizeHostname(currentUrl);
-    const prev = await getTabStoredEntry(tabId);
-    const profile = host ? await getSiteProfile(host) : null;
+    await tabMutationQueue.enqueue(tabId, async () => {
+      const currentUrl = changeInfo?.url ?? tab?.url;
+      const host = normalizeHostname(currentUrl);
+      const prev = await getTabStoredEntry(tabId);
+      const profile = host ? await getSiteProfile(host) : null;
 
-    const transition = classifyTabNavigationTransition({
-      previousHostname: prev?.hostname,
-      newHostname: host,
-      hasRememberedProfile: Boolean(profile),
-      hasActiveSession: Boolean(prev),
+      const transition = classifyTabNavigationTransition({
+        previousHostname: prev?.hostname,
+        newHostname: host,
+        hasRememberedProfile: Boolean(profile),
+        hasActiveSession: Boolean(prev),
+      });
+
+      if (transition === "noop") return;
+
+      if (transition === "clear-stale") {
+        await deleteTabStoredEntry(tabId);
+        await updateTabBadge(tabId, cloneDefaultSettings(), createEmptyAbLoop());
+        return;
+      }
+
+      if (!currentUrl || !isSupportedPageUrl(currentUrl)) return;
+      if (!(await hasHostAccessForUrl(currentUrl))) return;
+
+      if (transition === "apply-profile" && profile) {
+        await applySettingsToTab(tabId, profile.settings, currentUrl);
+        return;
+      }
+
+      if (transition === "reapply-session" && prev) {
+        await applySettingsToTab(tabId, prev.settings, currentUrl);
+      }
     });
-
-    if (transition === "noop") return;
-
-    if (transition === "clear-stale") {
-      await deleteTabStoredEntry(tabId);
-      await updateTabBadge(tabId, cloneDefaultSettings(), createEmptyAbLoop());
-      return;
-    }
-
-    if (!currentUrl || !isSupportedPageUrl(currentUrl)) return;
-    if (!(await hasHostAccessForUrl(currentUrl))) return;
-
-    if (transition === "apply-profile" && profile) {
-      await applySettingsToTab(tabId, profile.settings, currentUrl);
-      return;
-    }
-
-    if (transition === "reapply-session" && prev) {
-      await applySettingsToTab(tabId, prev.settings, currentUrl);
-    }
   },
 );
 
 ext?.tabs?.onRemoved?.addListener?.(async (tabId: number) => {
   if (!isValidTabId(tabId)) return;
-  await deleteTabStoredEntry(tabId);
+  await tabMutationQueue.enqueue(tabId, async () => {
+    await deleteTabStoredEntry(tabId);
+  });
 });
 
 // ============================================================================
@@ -445,26 +472,28 @@ ext?.commands?.onCommand?.addListener?.(async (command: string) => {
   if (!(await hasHostAccessForUrl(tab.url))) return;
 
   const tabId: number = tab.id;
-  if (command === "reset-audio") {
-    await resetTabAudio(tabId, tab.url);
-    return;
-  }
+  await tabMutationQueue.enqueue(tabId, async () => {
+    if (command === "reset-audio") {
+      await resetTabAudio(tabId, tab.url);
+      return;
+    }
 
-  if (command === "volume-up" || command === "volume-down") {
-    const stored = await getTabStoredEntry(tabId);
-    const host = normalizeHostname(tab.url);
-    const profile = host ? await getSiteProfile(host) : null;
-    const base = stored?.settings ?? profile?.settings ?? cloneDefaultSettings();
-    const delta = command === "volume-up" ? 25 : -25;
-    const nextVolume = clampVolume(base.volume + delta);
-    const nextSettings: AudioSettings = {
-      ...base,
-      volume: nextVolume,
-      muted: nextVolume === 0,
-      presetId: "custom",
-    };
-    await applySettingsToTab(tabId, nextSettings, tab.url);
-  }
+    if (command === "volume-up" || command === "volume-down") {
+      const stored = await getTabStoredEntry(tabId);
+      const host = normalizeHostname(tab.url);
+      const profile = host ? await getSiteProfile(host) : null;
+      const base = stored?.settings ?? profile?.settings ?? cloneDefaultSettings();
+      const delta = command === "volume-up" ? 25 : -25;
+      const nextVolume = clampVolume(base.volume + delta);
+      const nextSettings: AudioSettings = {
+        ...base,
+        volume: nextVolume,
+        muted: nextVolume === 0,
+        presetId: "custom",
+      };
+      await applySettingsToTab(tabId, nextSettings, tab.url);
+    }
+  });
 });
 
 // ============================================================================
@@ -502,7 +531,11 @@ ext?.runtime?.onMessage?.addListener?.(
               return;
             }
             const tab = await getTabByIdOrActive(message.tabId);
-            const result = await applySettingsToTab(message.tabId, message.settings, tab?.url);
+            const result = await enqueueApplySettingsToTab(
+              message.tabId,
+              message.settings,
+              tab?.url,
+            );
             sendResponse({ ok: true, data: result });
             return;
           }
@@ -513,7 +546,7 @@ ext?.runtime?.onMessage?.addListener?.(
               return;
             }
             const tab = await getTabByIdOrActive(message.tabId);
-            const status = await resetTabAudio(message.tabId, tab?.url);
+            const status = await enqueueResetTabAudio(message.tabId, tab?.url);
             sendResponse({
               ok: true,
               data: { settings: cloneDefaultSettings(), status },
@@ -531,25 +564,29 @@ ext?.runtime?.onMessage?.addListener?.(
               sendResponse({ ok: false, error: "Invalid A-B loop action" });
               return;
             }
-            const tab = await getTabByIdOrActive(message.tabId);
-            const injected = await ensureControllerInjected(message.tabId);
-            let status = emptyStatus();
-            if (injected) {
-              const res = await sendMessageToTab<MediaStatusSnapshot>(message.tabId, {
-                type: "VOLPITCH_AB_ACTION",
-                action: safeAction,
-              });
-              if (res?.ok && res.data) status = res.data;
-            }
-            const stored = await getTabStoredEntry(message.tabId);
-            const settings = stored?.settings ?? cloneDefaultSettings();
-            await setTabStoredEntry(
-              message.tabId,
-              settings,
-              status.abLoop,
-              normalizeHostname(tab?.url),
-            );
-            await updateTabBadge(message.tabId, settings, status.abLoop);
+            const tabId = message.tabId;
+            const status = await tabMutationQueue.enqueue(tabId, async () => {
+              const tab = await getTabByIdOrActive(tabId);
+              const injected = await ensureControllerInjected(tabId);
+              let nextStatus = emptyStatus();
+              if (injected) {
+                const res = await sendMessageToTab<MediaStatusSnapshot>(tabId, {
+                  type: "VOLPITCH_AB_ACTION",
+                  action: safeAction,
+                });
+                if (res?.ok && res.data) nextStatus = res.data;
+              }
+              const stored = await getTabStoredEntry(tabId);
+              const settings = stored?.settings ?? cloneDefaultSettings();
+              await setTabStoredEntry(
+                tabId,
+                settings,
+                nextStatus.abLoop,
+                normalizeHostname(tab?.url),
+              );
+              await updateTabBadge(tabId, settings, nextStatus.abLoop);
+              return nextStatus;
+            });
             sendResponse({ ok: true, data: status });
             return;
           }

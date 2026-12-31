@@ -12,6 +12,63 @@ export const MAX_SAVED_SITES = 250;
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
+/**
+ * Lightweight FIFO async serial queue to prevent read-modify-write race conditions
+ * on extension storage or rapid tab/shortcut mutations.
+ */
+export interface SerialQueue {
+  enqueue<T>(task: () => Promise<T>): Promise<T>;
+}
+
+export function createSerialQueue(): SerialQueue {
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    enqueue<T>(task: () => Promise<T>): Promise<T> {
+      const next = tail.then(task, task);
+      tail = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    },
+  };
+}
+
+/**
+ * Per-key FIFO async queue (e.g. per-tabId serialization) that automatically
+ * prunes idle keys once their chain drains so closed tabs never leak memory.
+ */
+export interface KeyedSerialQueue<K> {
+  enqueue<T>(key: K, task: () => Promise<T>): Promise<T>;
+  readonly activeKeyCount: number;
+}
+
+export function createKeyedSerialQueue<K>(): KeyedSerialQueue<K> {
+  const tails = new Map<K, Promise<unknown>>();
+  return {
+    enqueue<T>(key: K, task: () => Promise<T>): Promise<T> {
+      const prev = tails.get(key) ?? Promise.resolve();
+      const next = prev.then(task, task);
+      const settled = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      tails.set(key, settled);
+      void settled.finally(() => {
+        if (tails.get(key) === settled) {
+          tails.delete(key);
+        }
+      });
+      return next;
+    },
+    get activeKeyCount(): number {
+      return tails.size;
+    },
+  };
+}
+
+const siteProfileWriteQueue = createSerialQueue();
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 function getStorageLocal(): any {
   const g = globalThis as Record<string, any>;
@@ -200,31 +257,35 @@ export async function saveSiteProfile(
 ): Promise<SiteProfile | null> {
   const host = normalizeHostname(hostname);
   if (!host) return null;
-  const area = getStorageLocal();
-  const all = await loadAllSiteProfiles();
-  const profile: SiteProfile = {
-    hostname: host,
-    settings: sanitizeAudioSettings(settings),
-    updatedAt: Date.now(),
-  };
-  all[host] = profile;
-  if (area?.set) {
-    await area.set({ [SITE_PROFILES_STORAGE_KEY]: serializeSiteProfilesMap(all) });
-  }
-  return profile;
+  return siteProfileWriteQueue.enqueue(async () => {
+    const area = getStorageLocal();
+    const all = await loadAllSiteProfiles();
+    const profile: SiteProfile = {
+      hostname: host,
+      settings: sanitizeAudioSettings(settings),
+      updatedAt: Date.now(),
+    };
+    all[host] = profile;
+    if (area?.set) {
+      await area.set({ [SITE_PROFILES_STORAGE_KEY]: serializeSiteProfilesMap(all) });
+    }
+    return profile;
+  });
 }
 
 export async function removeSiteProfile(hostname: string): Promise<void> {
   const host = normalizeHostname(hostname);
   if (!host) return;
-  const area = getStorageLocal();
-  const all = await loadAllSiteProfiles();
-  if (Object.prototype.hasOwnProperty.call(all, host)) {
-    delete all[host];
-    if (area?.set) {
-      await area.set({ [SITE_PROFILES_STORAGE_KEY]: serializeSiteProfilesMap(all) });
+  return siteProfileWriteQueue.enqueue(async () => {
+    const area = getStorageLocal();
+    const all = await loadAllSiteProfiles();
+    if (Object.prototype.hasOwnProperty.call(all, host)) {
+      delete all[host];
+      if (area?.set) {
+        await area.set({ [SITE_PROFILES_STORAGE_KEY]: serializeSiteProfilesMap(all) });
+      }
     }
-  }
+  });
 }
 
 export async function loadUiPreferences(defaultLang: VolPitchLanguage): Promise<UiPreferences> {

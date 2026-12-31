@@ -91,6 +91,7 @@ class VolPitchPopupApp {
   private peakHold = 0;
   private peakHoldFrames = 0;
   private pollTimer: number | null = null;
+  private pollInFlight = false;
   private pushDebounceTimer: number | null = null;
   private statusClearTimer: number | null = null;
 
@@ -216,6 +217,7 @@ class VolPitchPopupApp {
       this.prefs.theme = cycleThemePreference(this.prefs.theme);
       applyThemeToDocument(this.prefs.theme);
       this.renderLocalizedChrome();
+      this.drawVuMeter();
       await saveUiPreferences(this.prefs);
     });
 
@@ -403,10 +405,22 @@ class VolPitchPopupApp {
       }
     });
 
-    window.addEventListener("unload", () => {
-      if (this.pollTimer !== null) {
-        window.clearInterval(this.pollTimer);
+    // Clean up all timers on pagehide and pause/resume polling cleanly on visibilitychange
+    window.addEventListener("pagehide", () => {
+      this.cleanupTimers(true);
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        this.cleanupTimers(true);
+      } else {
+        this.drawVuMeter();
+        this.startPolling();
       }
+    });
+
+    window.addEventListener("resize", () => {
+      this.drawVuMeter();
     });
   }
 
@@ -519,10 +533,11 @@ class VolPitchPopupApp {
     this.muteBtn.textContent = this.settings.muted ? this.t("unmute") : this.t("mute");
 
     for (const btn of this.volumeQuickRow.querySelectorAll<HTMLButtonElement>("button[data-vol]")) {
-      btn.disabled = disabled;
+      const volVal = Number(btn.dataset.vol);
+      btn.disabled = disabled || (dspBlockedByCors && volVal > 100);
       btn.setAttribute(
         "aria-pressed",
-        String(!this.settings.muted && Number(btn.dataset.vol) === this.settings.volume),
+        String(!this.settings.muted && volVal === this.settings.volume),
       );
     }
 
@@ -732,13 +747,33 @@ class VolPitchPopupApp {
     }
   }
 
-  private drawVuMeter(): void {
+  private syncVuCanvasResolution(): {
+    width: number;
+    height: number;
+    ctx: CanvasRenderingContext2D | null;
+  } {
     const canvas = this.vuCanvas;
+    const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(120, Math.round(rect.width || 260));
+    const cssH = Math.max(8, Math.round(rect.height || 10));
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
     const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    return { width: cssW, height: cssH, ctx };
+  }
+
+  private drawVuMeter(): void {
+    const { width: w, height: h, ctx } = this.syncVuCanvasResolution();
     if (!ctx) return;
 
-    const w = canvas.width;
-    const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
     const meter = this.status.meter;
@@ -756,10 +791,11 @@ class VolPitchPopupApp {
     const segments = 26;
     const gap = 2;
     const segW = (w - gap * (segments + 1)) / segments;
+    const barW = Math.max(1, Math.floor(segW * 2) / 2);
     const litCount = Math.round(level * segments);
 
     for (let i = 0; i < segments; i++) {
-      const x = gap + i * (segW + gap);
+      const x = Math.round((gap + i * (segW + gap)) * 2) / 2;
       const frac = i / segments;
       if (i < litCount) {
         if (frac > 0.86) ctx.fillStyle = "#F43F5E";
@@ -767,14 +803,17 @@ class VolPitchPopupApp {
         else if (frac > 0.4) ctx.fillStyle = "#38BDF8";
         else ctx.fillStyle = "#6366F1";
       } else {
-        ctx.fillStyle = "rgba(148, 163, 184, 0.22)";
+        ctx.fillStyle = "rgba(148, 163, 184, 0.24)";
       }
-      ctx.fillRect(x, 1, Math.max(1, segW), h - 2);
+      ctx.fillRect(x, 1, barW, Math.max(2, h - 2));
     }
 
     if (this.peakHold > 0.02) {
       const px = Math.min(w - 3, Math.max(2, Math.round(this.peakHold * (w - 4))));
-      ctx.fillStyle = meter.clipping ? "#F43F5E" : "#F8FAFC";
+      const peakNeutral =
+        getComputedStyle(document.documentElement).getPropertyValue("--text-primary").trim() ||
+        "#F8FAFC";
+      ctx.fillStyle = meter.clipping ? "#F43F5E" : peakNeutral;
       ctx.fillRect(px, 0, 2, h);
     }
 
@@ -817,29 +856,43 @@ class VolPitchPopupApp {
 
   private async pushSettingsNow(): Promise<void> {
     if (!this.supported || this.hostPermissionMissing || this.tabId < 0) return;
+    const targetTabId = this.tabId;
+    const payloadSettings: AudioSettings = {
+      ...this.settings,
+      eq: { ...this.settings.eq },
+    };
     const res = await sendRuntimeMessage<{
       settings: AudioSettings;
       status: MediaStatusSnapshot;
     }>({
       type: "VOLPITCH_BG_UPDATE_SETTINGS",
-      tabId: this.tabId,
-      settings: this.settings,
+      tabId: targetTabId,
+      settings: payloadSettings,
     });
-    if (res.ok && res.data) {
+    if (res.ok && res.data && this.tabId === targetTabId) {
+      const statusFlagsChanged =
+        res.data.status.mediaCount !== this.status.mediaCount ||
+        res.data.status.corsDegraded !== this.status.corsDegraded ||
+        res.data.status.isLiveStream !== this.status.isLiveStream;
       this.status = res.data.status;
-      this.renderAbLoop();
+      if (statusFlagsChanged) {
+        this.renderControls();
+      } else {
+        this.renderAbLoop();
+      }
       this.drawVuMeter();
     }
   }
 
   private async dispatchAbAction(action: AbLoopAction): Promise<void> {
     if (!this.supported || this.hostPermissionMissing || this.tabId < 0) return;
+    const targetTabId = this.tabId;
     const res = await sendRuntimeMessage<MediaStatusSnapshot>({
       type: "VOLPITCH_BG_AB_ACTION",
-      tabId: this.tabId,
+      tabId: targetTabId,
       action,
     });
-    if (res.ok && res.data) {
+    if (res.ok && res.data && this.tabId === targetTabId) {
       this.status = res.data;
       this.renderAbLoop();
     }
@@ -847,13 +900,19 @@ class VolPitchPopupApp {
 
   private async handleResetAll(): Promise<void> {
     if (!this.supported || this.hostPermissionMissing || this.tabId < 0) return;
+    if (this.pushDebounceTimer !== null) {
+      window.clearTimeout(this.pushDebounceTimer);
+      this.pushDebounceTimer = null;
+    }
+    const targetTabId = this.tabId;
     const res = await sendRuntimeMessage<{
       settings: AudioSettings;
       status: MediaStatusSnapshot;
     }>({
       type: "VOLPITCH_BG_RESET_TAB",
-      tabId: this.tabId,
+      tabId: targetTabId,
     });
+    if (this.tabId !== targetTabId) return;
     this.settings = res.ok && res.data ? res.data.settings : cloneDefaultSettings();
     if (res.ok && res.data) {
       this.status = res.data.status;
@@ -864,6 +923,10 @@ class VolPitchPopupApp {
   }
 
   private async refreshState(overrideTabId?: number): Promise<void> {
+    if (this.pushDebounceTimer !== null) {
+      window.clearTimeout(this.pushDebounceTimer);
+      this.pushDebounceTimer = null;
+    }
     const res = await sendRuntimeMessage<TabFullStatePayload>({
       type: "VOLPITCH_BG_GET_TAB_STATE",
       tabId: overrideTabId,
@@ -883,25 +946,62 @@ class VolPitchPopupApp {
     this.drawVuMeter();
   }
 
+  private stopPolling(): void {
+    if (this.pollTimer !== null) {
+      window.clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  private cleanupTimers(flushPendingSettings = false): void {
+    this.stopPolling();
+    if (this.pushDebounceTimer !== null) {
+      window.clearTimeout(this.pushDebounceTimer);
+      this.pushDebounceTimer = null;
+      if (flushPendingSettings) {
+        void this.pushSettingsNow();
+      }
+    }
+    if (this.statusClearTimer !== null) {
+      window.clearTimeout(this.statusClearTimer);
+      this.statusClearTimer = null;
+    }
+  }
+
   private startPolling(): void {
+    if (this.pollTimer !== null || document.visibilityState === "hidden") return;
     this.pollTimer = window.setInterval(async () => {
-      if (!this.supported || this.hostPermissionMissing || this.tabId < 0) return;
-      const res = await sendRuntimeMessage<MediaStatusSnapshot>({
-        type: "VOLPITCH_BG_POLL_STATUS",
-        tabId: this.tabId,
-      });
-      if (res.ok && res.data) {
-        const mediaChanged =
-          res.data.mediaCount !== this.status.mediaCount ||
-          res.data.corsDegraded !== this.status.corsDegraded ||
-          res.data.isLiveStream !== this.status.isLiveStream;
-        this.status = res.data;
-        if (mediaChanged) {
-          this.renderControls();
-        } else {
-          this.renderAbLoop();
+      if (
+        this.pollInFlight ||
+        document.visibilityState === "hidden" ||
+        !this.supported ||
+        this.hostPermissionMissing ||
+        this.tabId < 0
+      ) {
+        return;
+      }
+      const targetTabId = this.tabId;
+      this.pollInFlight = true;
+      try {
+        const res = await sendRuntimeMessage<MediaStatusSnapshot>({
+          type: "VOLPITCH_BG_POLL_STATUS",
+          tabId: targetTabId,
+        });
+        if (res.ok && res.data && this.tabId === targetTabId) {
+          const mediaChanged =
+            res.data.mediaCount !== this.status.mediaCount ||
+            res.data.corsDegraded !== this.status.corsDegraded ||
+            res.data.isLiveStream !== this.status.isLiveStream;
+          this.status = res.data;
+          if (mediaChanged) {
+            this.renderControls();
+          } else {
+            this.renderAbLoop();
+          }
+          this.drawVuMeter();
         }
-        this.drawVuMeter();
+      } finally {
+        this.pollInFlight = false;
       }
     }, 120);
   }

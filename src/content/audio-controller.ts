@@ -5,9 +5,17 @@
  * triggers a shortcut, or visits a remembered hostname (zero idle overhead on normal tabs).
  *
  * Capabilities:
+ * - Lazy Zero-Hijack Web Audio Attach: never creates an AudioContext or calls
+ *   createMediaElementSource() while settings are flat default (volume=100, muted=false,
+ *   pitch=0, eq=0/0/0, mono=false). Tracks media elements & predicts CORS safety non-invasively.
+ * - Bit-Transparent Flat Reset: when reset to flat after engaging Web Audio, smoothly bypasses
+ *   both the 4-phase pitch shifter and the DynamicsCompressorNode limiter.
  * - Discovers all <video>/<audio> across light DOM, open Shadow DOM, and MutationObserver additions.
  * - Tracks attached media elements in a WeakMap (never double-calls createMediaElementSource)
  *   and disconnects removed/detached DOM elements to prevent memory leaks on long SPA sessions.
+ * - AbortController-backed listener lifecycle: `dispose()` removes ALL document & media listeners,
+ *   disposes the pitch shifter while keeping any bound media audible via direct passthrough, and
+ *   clears tracked sets + global handle cleanly.
  * - CORS Safety Guard: never silences unverified cross-origin direct media URLs; degrades cleanly
  *   to native volume/speed + A-B loop and reports honest status back to popup.
  * - Zero direct AudioParam.value mutations: all runtime updates use click-free `smoothAudioParam`.
@@ -23,9 +31,11 @@ import {
   createEmptyAbLoop,
   initAudioParam,
   isLiveMediaDuration,
+  needsWebAudioProcessing,
   reduceAbLoop,
   sanitizeAbLoopAction,
   selectPrimaryMediaIndex,
+  shouldEngageLimiter,
   smoothAudioParam,
   volumePercentToGain,
 } from "../audio/dsp-math.js";
@@ -53,9 +63,9 @@ interface MediaElementCompat extends HTMLMediaElement {
   webkitPreservesPitch?: boolean;
 }
 
-const CONTROLLER_GLOBAL_KEY = "__volpitchAudioControllerV1";
+export const CONTROLLER_GLOBAL_KEY = "__volpitchAudioControllerV1";
 
-class VolPitchTabController {
+export class VolPitchTabController {
   private ctx: AudioContext | null = null;
   private masterInput: GainNode | null = null;
   private pitchShifter: FourPhasePitchShifter | null = null;
@@ -74,12 +84,15 @@ class VolPitchTabController {
 
   private readonly attachedMap = new WeakMap<HTMLMediaElement, AttachedMediaRecord>();
   private readonly observedSet = new WeakSet<HTMLMediaElement>();
+  private readonly corsSafeSet = new WeakSet<HTMLMediaElement>();
   private readonly corsDegradedSet = new WeakSet<HTMLMediaElement>();
+  private readonly corsFallbackTouched = new WeakSet<HTMLMediaElement>();
   private readonly rateRetryCounts = new WeakMap<
     HTMLMediaElement,
     { count: number; windowStart: number }
   >();
   private readonly trackedElements = new Set<HTMLMediaElement>();
+  private readonly listenerAbort = new AbortController();
 
   private settings: AudioSettings = cloneDefaultSettings();
   private abLoop: AbLoopState = createEmptyAbLoop();
@@ -87,11 +100,21 @@ class VolPitchTabController {
   private observer: MutationObserver | null = null;
   private scanScheduled = false;
   private applyingRateGuard = false;
+  private graphEngaged = false;
+  private speedEngaged = false;
   private disposed = false;
 
   private readonly onUserGestureResume = () => {
     this.resumeContextIfNeeded();
   };
+
+  private runtimeListener:
+    | ((
+        message: RuntimeMessage,
+        sender: { id?: string; url?: string } | undefined,
+        sendResponse: (res: RuntimeResponse) => void,
+      ) => boolean)
+    | null = null;
 
   constructor() {
     this.scanAndBindAllMedia();
@@ -154,11 +177,12 @@ class VolPitchTabController {
     initAudioParam(limiter.attack, 0.003, now);
     initAudioParam(limiter.release, 0.05, now);
 
+    // Start dry (bit-transparent); syncGraphToSettings smoothly engages limiter when boosting
     const limiterWet = ctx.createGain();
-    initAudioParam(limiterWet.gain, 1, now);
+    initAudioParam(limiterWet.gain, 0, now);
 
     const limiterDry = ctx.createGain();
-    initAudioParam(limiterDry.gain, 0, now);
+    initAudioParam(limiterDry.gain, 1, now);
 
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
@@ -215,22 +239,23 @@ class VolPitchTabController {
 
   private installGestureResumeListeners(): void {
     if (typeof document === "undefined") return;
-    document.addEventListener("pointerdown", this.onUserGestureResume, { passive: true });
-    document.addEventListener("keydown", this.onUserGestureResume, { passive: true });
+    const { signal } = this.listenerAbort;
+    document.addEventListener("pointerdown", this.onUserGestureResume, { passive: true, signal });
+    document.addEventListener("keydown", this.onUserGestureResume, { passive: true, signal });
   }
 
   private collectMediaElements(
     root: Document | ShadowRoot | Element,
     out: Set<HTMLMediaElement>,
   ): void {
-    if (root instanceof HTMLMediaElement) {
+    if (typeof HTMLMediaElement !== "undefined" && root instanceof HTMLMediaElement) {
       out.add(root);
     }
     if ("querySelectorAll" in root) {
       const media = root.querySelectorAll("video, audio");
       for (const node of media) {
-        if (node instanceof HTMLMediaElement) {
-          out.add(node);
+        if (typeof HTMLMediaElement === "undefined" || node instanceof HTMLMediaElement) {
+          out.add(node as HTMLMediaElement);
         }
       }
       // Penetrate open Shadow DOM trees
@@ -255,7 +280,9 @@ class VolPitchTabController {
           }
           this.attachedMap.delete(el);
         }
+        this.corsSafeSet.delete(el);
         this.corsDegradedSet.delete(el);
+        this.corsFallbackTouched.delete(el);
         this.trackedElements.delete(el);
       }
     }
@@ -271,11 +298,18 @@ class VolPitchTabController {
       this.collectMediaElements(document, found);
     }
 
+    const shouldAttachWebAudio = this.graphEngaged || needsWebAudioProcessing(this.settings);
+    if (shouldAttachWebAudio) {
+      this.graphEngaged = true;
+    }
+
     for (const el of found) {
       this.trackedElements.add(el);
       this.bindElementLifecycle(el);
-      this.tryAttachElement(el);
-      this.applyPlaybackSpeedToElement(el);
+      this.classifyOrAttachElement(el, shouldAttachWebAudio);
+      if (this.speedEngaged) {
+        this.applyPlaybackSpeedToElement(el);
+      }
     }
   }
 
@@ -292,70 +326,98 @@ class VolPitchTabController {
     if (this.observedSet.has(el)) return;
     this.observedSet.add(el);
 
+    const { signal } = this.listenerAbort;
     const onMediaReady = () => {
       if (this.disposed) return;
-      this.tryAttachElement(el);
-      this.applyPlaybackSpeedToElement(el);
-      this.resumeContextIfNeeded();
+      const shouldAttach = this.graphEngaged || needsWebAudioProcessing(this.settings);
+      if (shouldAttach) {
+        this.graphEngaged = true;
+      }
+      this.classifyOrAttachElement(el, shouldAttach);
+      if (this.speedEngaged) {
+        this.applyPlaybackSpeedToElement(el);
+      }
+      if (this.graphEngaged) {
+        this.resumeContextIfNeeded();
+      }
     };
 
-    el.addEventListener("loadedmetadata", onMediaReady);
-    el.addEventListener("play", onMediaReady);
-    el.addEventListener("playing", onMediaReady);
+    el.addEventListener("loadedmetadata", onMediaReady, { signal });
+    el.addEventListener("play", onMediaReady, { signal });
+    el.addEventListener("playing", onMediaReady, { signal });
 
-    el.addEventListener("ratechange", () => {
-      if (this.disposed || this.applyingRateGuard) return;
-      if (Math.abs(this.settings.speed - 1.0) < 0.005) return;
-      if (Math.abs(el.playbackRate - this.settings.speed) < 0.005) return;
+    el.addEventListener(
+      "ratechange",
+      () => {
+        if (this.disposed || this.applyingRateGuard) return;
+        if (!this.speedEngaged || Math.abs(this.settings.speed - 1.0) < 0.005) return;
+        if (Math.abs(el.playbackRate - this.settings.speed) < 0.005) return;
 
-      // Guard against runaway player rate-reset loops (max 3 corrections / second)
-      const now = Date.now();
-      const rec = this.rateRetryCounts.get(el) ?? { count: 0, windowStart: now };
-      if (now - rec.windowStart > 1000) {
-        rec.count = 0;
-        rec.windowStart = now;
-      }
-      if (rec.count >= 3) return;
-      rec.count += 1;
-      this.rateRetryCounts.set(el, rec);
+        // Guard against runaway player rate-reset loops (max 3 corrections / second)
+        const now = Date.now();
+        const rec = this.rateRetryCounts.get(el) ?? { count: 0, windowStart: now };
+        if (now - rec.windowStart > 1000) {
+          rec.count = 0;
+          rec.windowStart = now;
+        }
+        if (rec.count >= 3) return;
+        rec.count += 1;
+        this.rateRetryCounts.set(el, rec);
 
-      this.applyPlaybackSpeedToElement(el);
-    });
+        this.applyPlaybackSpeedToElement(el);
+      },
+      { signal },
+    );
   }
 
-  private tryAttachElement(el: HTMLMediaElement): void {
+  private classifyOrAttachElement(el: HTMLMediaElement, shouldAttachWebAudio: boolean): void {
     if (this.attachedMap.has(el)) {
+      this.corsSafeSet.add(el);
       this.corsDegradedSet.delete(el);
       return;
     }
 
     const sourceChildUrls: string[] = [];
-    for (const child of el.querySelectorAll("source")) {
-      const s = child.getAttribute("src");
-      if (s) sourceChildUrls.push(s);
+    if (typeof el.querySelectorAll === "function") {
+      for (const child of el.querySelectorAll("source")) {
+        const s = child.getAttribute("src");
+        if (s) sourceChildUrls.push(s);
+      }
     }
 
     const decision = classifyMediaCorsSafety({
       currentSrc: el.currentSrc,
-      src: el.getAttribute("src") ?? el.src,
+      src: typeof el.getAttribute === "function" ? (el.getAttribute("src") ?? el.src) : el.src,
       hasSrcObject: Boolean(el.srcObject),
-      crossOrigin: el.getAttribute("crossorigin"),
+      crossOrigin: typeof el.getAttribute === "function" ? el.getAttribute("crossorigin") : null,
       sourceChildUrls,
       pageOrigin: typeof location !== "undefined" ? location.origin : "",
     });
 
     if (decision.kind === "no-source") {
+      this.corsSafeSet.delete(el);
+      this.corsDegradedSet.delete(el);
       return;
     }
 
     if (!decision.safeForWebAudio) {
-      // Protect user audio from CORS zero-silencing: gracefully degrade to native volume/speed/A-B loop
+      // Predict CORS safety non-invasively; only adjust native volume once user modifies DSP settings
+      this.corsSafeSet.delete(el);
       this.corsDegradedSet.add(el);
-      this.applyNativeFallbackVolume(el);
+      if (shouldAttachWebAudio) {
+        this.applyNativeFallbackVolume(el);
+      }
       return;
     }
 
     this.corsDegradedSet.delete(el);
+    this.corsSafeSet.add(el);
+
+    // Lazy Zero-Hijack: stay completely untouched until user engages a Web Audio DSP control!
+    if (!shouldAttachWebAudio) {
+      return;
+    }
+
     const ctx = this.ensureAudioGraph();
     if (!ctx || !this.masterInput) return;
 
@@ -369,6 +431,7 @@ class VolPitchTabController {
       }
     } catch {
       // Element already connected elsewhere or unsupported — fall back safely without throwing
+      this.corsSafeSet.delete(el);
       this.corsDegradedSet.add(el);
       this.applyNativeFallbackVolume(el);
     }
@@ -377,6 +440,7 @@ class VolPitchTabController {
   private applyNativeFallbackVolume(el: HTMLMediaElement): void {
     if (!this.corsDegradedSet.has(el)) return;
     try {
+      this.corsFallbackTouched.add(el);
       el.muted = this.settings.muted || this.settings.volume === 0;
       el.volume = Math.min(1, Math.max(0, this.settings.volume / 100));
     } catch {
@@ -402,9 +466,12 @@ class VolPitchTabController {
   }
 
   private syncGraphToSettings(): void {
+    const dspActive = needsWebAudioProcessing(this.settings);
     for (const el of this.trackedElements) {
-      this.applyPlaybackSpeedToElement(el);
-      if (this.corsDegradedSet.has(el)) {
+      if (this.speedEngaged) {
+        this.applyPlaybackSpeedToElement(el);
+      }
+      if (this.corsDegradedSet.has(el) && (dspActive || this.corsFallbackTouched.has(el))) {
         this.applyNativeFallbackVolume(el);
       }
     }
@@ -439,16 +506,18 @@ class VolPitchTabController {
       smoothAudioParam(this.volumeGain.gain, targetGain, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
     }
 
+    // Transparent flat bypass: engage DynamicsCompressorNode ONLY when limiter is on AND boosting
     if (this.limiterWet && this.limiterDry) {
+      const engageLimiter = shouldEngageLimiter(this.settings);
       smoothAudioParam(
         this.limiterWet.gain,
-        this.settings.limiter ? 1 : 0,
+        engageLimiter ? 1 : 0,
         now,
         AUDIO_PARAM_SMOOTH_TAU_SEC,
       );
       smoothAudioParam(
         this.limiterDry.gain,
-        this.settings.limiter ? 0 : 1,
+        engageLimiter ? 0 : 1,
         now,
         AUDIO_PARAM_SMOOTH_TAU_SEC,
       );
@@ -477,7 +546,7 @@ class VolPitchTabController {
 
     const infos = candidates.map((el) => {
       let areaPx = 0;
-      if (el instanceof HTMLVideoElement) {
+      if (typeof HTMLVideoElement !== "undefined" && el instanceof HTMLVideoElement) {
         const rect = el.getBoundingClientRect();
         areaPx = Math.max(0, rect.width) * Math.max(0, rect.height);
       }
@@ -540,6 +609,12 @@ class VolPitchTabController {
   applySettings(rawSettings: AudioSettings): MediaStatusSnapshot {
     const prevSpeed = this.settings.speed;
     this.settings = sanitizeAudioSettings(rawSettings);
+    if (needsWebAudioProcessing(this.settings)) {
+      this.graphEngaged = true;
+    }
+    if (Math.abs(this.settings.speed - 1.0) >= 0.005) {
+      this.speedEngaged = true;
+    }
     if (Math.abs(this.settings.speed - prevSpeed) >= 0.005) {
       for (const el of this.trackedElements) {
         this.rateRetryCounts.delete(el);
@@ -547,7 +622,12 @@ class VolPitchTabController {
     }
     this.scanAndBindAllMedia();
     this.syncGraphToSettings();
-    this.resumeContextIfNeeded();
+    if (Math.abs(this.settings.speed - 1.0) < 0.005) {
+      this.speedEngaged = false;
+    }
+    if (this.graphEngaged) {
+      this.resumeContextIfNeeded();
+    }
     return this.getStatus();
   }
 
@@ -572,16 +652,28 @@ class VolPitchTabController {
     }
 
     this.updateAbTimer();
-    this.resumeContextIfNeeded();
+    if (this.graphEngaged) {
+      this.resumeContextIfNeeded();
+    }
     return this.getStatus();
   }
 
   resetAll(): MediaStatusSnapshot {
+    const wasSpeedEngaged = this.speedEngaged;
     this.settings = cloneDefaultSettings();
     this.abLoop = createEmptyAbLoop();
     this.updateAbTimer();
     this.scanAndBindAllMedia();
+    if (wasSpeedEngaged) {
+      for (const el of this.trackedElements) {
+        this.applyPlaybackSpeedToElement(el);
+      }
+      this.speedEngaged = false;
+    }
     this.syncGraphToSettings();
+    for (const el of this.trackedElements) {
+      this.corsFallbackTouched.delete(el);
+    }
     return this.getStatus();
   }
 
@@ -589,10 +681,17 @@ class VolPitchTabController {
     this.scanAndBindAllMedia();
 
     let attachedCount = 0;
+    let eligibleSafeCount = 0;
     let corsDegradedCount = 0;
     for (const el of this.trackedElements) {
-      if (this.attachedMap.has(el)) attachedCount++;
-      else if (this.corsDegradedSet.has(el)) corsDegradedCount++;
+      if (this.attachedMap.has(el)) {
+        attachedCount++;
+        eligibleSafeCount++;
+      } else if (this.corsSafeSet.has(el)) {
+        eligibleSafeCount++;
+      } else if (this.corsDegradedSet.has(el)) {
+        corsDegradedCount++;
+      }
     }
 
     const primary = this.getPrimaryMediaElement();
@@ -612,7 +711,7 @@ class VolPitchTabController {
       mediaCount: this.trackedElements.size,
       attachedCount,
       corsDegradedCount,
-      corsDegraded: corsDegradedCount > 0 && attachedCount === 0,
+      corsDegraded: corsDegradedCount > 0 && eligibleSafeCount === 0,
       playing: Boolean(primary && !primary.paused && !primary.ended),
       isLiveStream,
       currentTime: primary && Number.isFinite(primary.currentTime) ? primary.currentTime : 0,
@@ -628,15 +727,104 @@ class VolPitchTabController {
     if (this.disposed) return;
     this.resetAll();
     this.disposed = true;
+    this.listenerAbort.abort();
+
     if (this.abTimer !== null) {
       window.clearInterval(this.abTimer);
       this.abTimer = null;
     }
     this.observer?.disconnect();
     this.observer = null;
-    if (typeof document !== "undefined") {
-      document.removeEventListener("pointerdown", this.onUserGestureResume);
-      document.removeEventListener("keydown", this.onUserGestureResume);
+
+    const g = globalThis as Record<string, any>;
+    const runtime = g.browser?.runtime ?? g.chrome?.runtime;
+    if (this.runtimeListener && runtime?.onMessage?.removeListener) {
+      try {
+        runtime.onMessage.removeListener(this.runtimeListener);
+      } catch {
+        // ignore listener removal failure during teardown
+      }
+    }
+    this.runtimeListener = null;
+
+    let hasBoundConnectedMedia = false;
+    for (const el of this.trackedElements) {
+      if (el.isConnected && this.attachedMap.has(el)) {
+        hasBoundConnectedMedia = true;
+        break;
+      }
+    }
+
+    if (this.ctx) {
+      if (hasBoundConnectedMedia && this.masterInput) {
+        // Keep previously captured <video>/<audio> audible via 0ms direct passthrough while freeing DSP!
+        try {
+          this.masterInput.connect(this.ctx.destination);
+          if (this.pitchShifter) {
+            try {
+              this.masterInput.disconnect(this.pitchShifter.input);
+            } catch {
+              this.masterInput.disconnect();
+              this.masterInput.connect(this.ctx.destination);
+            }
+          }
+        } catch {
+          // ignore disconnect errors during teardown
+        }
+      }
+
+      this.pitchShifter?.dispose();
+      this.pitchShifter = null;
+
+      for (const node of [
+        this.eqBass,
+        this.eqMid,
+        this.eqTreble,
+        this.stereoGate,
+        this.monoSum,
+        this.monoGate,
+        this.volumeGain,
+        this.limiter,
+        this.limiterWet,
+        this.limiterDry,
+        this.analyser,
+      ]) {
+        try {
+          node?.disconnect();
+        } catch {
+          // ignore disconnect errors
+        }
+      }
+
+      if (!hasBoundConnectedMedia) {
+        try {
+          this.masterInput?.disconnect();
+        } catch {
+          // ignore disconnect errors
+        }
+        this.ctx.close?.().catch(() => {});
+        this.ctx = null;
+        this.masterInput = null;
+      }
+
+      this.eqBass = null;
+      this.eqMid = null;
+      this.eqTreble = null;
+      this.stereoGate = null;
+      this.monoSum = null;
+      this.monoGate = null;
+      this.volumeGain = null;
+      this.limiter = null;
+      this.limiterWet = null;
+      this.limiterDry = null;
+      this.analyser = null;
+      this.analyserBuf = null;
+    }
+
+    this.trackedElements.clear();
+    const holder = globalThis as Record<string, unknown>;
+    if (holder[CONTROLLER_GLOBAL_KEY] === this) {
+      delete holder[CONTROLLER_GLOBAL_KEY];
     }
   }
 
@@ -645,67 +833,70 @@ class VolPitchTabController {
     const runtime = g.browser?.runtime ?? g.chrome?.runtime;
     if (!runtime?.onMessage?.addListener) return;
 
-    runtime.onMessage.addListener(
-      (
-        message: RuntimeMessage,
-        sender: { id?: string; url?: string } | undefined,
-        sendResponse: (res: RuntimeResponse) => void,
-      ) => {
-        if (!isTrustedRuntimeSender(sender, runtime.id, false)) {
-          return false;
-        }
-        if (!message || typeof message !== "object" || typeof message.type !== "string") {
-          return false;
-        }
-        if (!message.type.startsWith("VOLPITCH_") || message.type.startsWith("VOLPITCH_BG_")) {
-          return false;
-        }
+    this.runtimeListener = (
+      message: RuntimeMessage,
+      sender: { id?: string; url?: string } | undefined,
+      sendResponse: (res: RuntimeResponse) => void,
+    ) => {
+      if (this.disposed) return false;
+      if (!isTrustedRuntimeSender(sender, runtime.id, false)) {
+        return false;
+      }
+      if (!message || typeof message !== "object" || typeof message.type !== "string") {
+        return false;
+      }
+      if (!message.type.startsWith("VOLPITCH_") || message.type.startsWith("VOLPITCH_BG_")) {
+        return false;
+      }
 
-        try {
-          switch (message.type) {
-            case "VOLPITCH_PING":
-              sendResponse({ ok: true, data: { alive: true, status: this.getStatus() } });
-              return false;
+      try {
+        switch (message.type) {
+          case "VOLPITCH_PING":
+            sendResponse({ ok: true, data: { alive: true, status: this.getStatus() } });
+            return false;
 
-            case "VOLPITCH_APPLY_SETTINGS":
-              sendResponse({ ok: true, data: this.applySettings(message.settings) });
-              return false;
+          case "VOLPITCH_APPLY_SETTINGS":
+            sendResponse({ ok: true, data: this.applySettings(message.settings) });
+            return false;
 
-            case "VOLPITCH_GET_STATUS":
+          case "VOLPITCH_GET_STATUS":
+            if (this.graphEngaged) {
               this.resumeContextIfNeeded();
-              sendResponse({ ok: true, data: this.getStatus() });
-              return false;
+            }
+            sendResponse({ ok: true, data: this.getStatus() });
+            return false;
 
-            case "VOLPITCH_RESET":
-              sendResponse({ ok: true, data: this.resetAll() });
-              return false;
+          case "VOLPITCH_RESET":
+            sendResponse({ ok: true, data: this.resetAll() });
+            return false;
 
-            case "VOLPITCH_AB_ACTION":
-              sendResponse({ ok: true, data: this.handleAbAction(message.action) });
-              return false;
+          case "VOLPITCH_AB_ACTION":
+            sendResponse({ ok: true, data: this.handleAbAction(message.action) });
+            return false;
 
-            case "VOLPITCH_DISPOSE":
-              this.dispose();
-              sendResponse({ ok: true });
-              return false;
+          case "VOLPITCH_DISPOSE":
+            this.dispose();
+            sendResponse({ ok: true });
+            return false;
 
-            default:
-              return false;
-          }
-        } catch (err) {
-          sendResponse({
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-          });
-          return false;
+          default:
+            return false;
         }
-      },
-    );
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return false;
+      }
+    };
+
+    runtime.onMessage.addListener(this.runtimeListener);
   }
 }
 
-// Idempotent singleton initialization per isolated content-script world
+// Idempotent singleton initialization per isolated content-script world (browser pages only)
 const globalHolder = globalThis as Record<string, unknown>;
-if (!globalHolder[CONTROLLER_GLOBAL_KEY]) {
+if (typeof document !== "undefined" && !globalHolder[CONTROLLER_GLOBAL_KEY]) {
   globalHolder[CONTROLLER_GLOBAL_KEY] = new VolPitchTabController();
 }

@@ -7,7 +7,13 @@
  * live-stream guards, and multi-media priority) is unit-tested directly under Node.js.
  */
 
-import type { AbLoopAction, AbLoopState, CorsSafetyKind, MeterSnapshot } from "../shared/types.js";
+import type {
+  AbLoopAction,
+  AbLoopState,
+  AudioSettings,
+  CorsSafetyKind,
+  MeterSnapshot,
+} from "../shared/types.js";
 
 /** Delay-line pitch shifter window duration (80 ms: warm lows, low latency). */
 export const PITCH_WINDOW_SEC = 0.08;
@@ -121,6 +127,43 @@ export function semitonesAndCentsToRatio(semitones: number, cents: number): numb
 
 export function isPitchBypass(semitones: number, cents: number): boolean {
   return clampSemitones(semitones) === 0 && clampCents(cents) === 0;
+}
+
+/**
+ * Returns `true` ONLY when at least one Web Audio DSP stage differs from bit-transparent
+ * unity passthrough (`volume=100, muted=false, semitones=0, cents=0, eq=0/0/0, mono=false`).
+ * Pure playback speed changes (`speed`) use native `HTMLMediaElement.playbackRate` and do NOT
+ * require hijacking the media element into an `AudioContext`.
+ */
+export function needsWebAudioProcessing(settings: AudioSettings): boolean {
+  return (
+    clampVolume(settings.volume) !== 100 ||
+    Boolean(settings.muted) ||
+    clampSemitones(settings.semitones) !== 0 ||
+    clampCents(settings.cents) !== 0 ||
+    clampEqGain(settings.eq.bass) !== 0 ||
+    clampEqGain(settings.eq.mid) !== 0 ||
+    clampEqGain(settings.eq.treble) !== 0 ||
+    Boolean(settings.mono)
+  );
+}
+
+/**
+ * Determines whether the soft limiter (`DynamicsCompressorNode`) should be active in the wet path.
+ * When settings are flat (100% unity, no boost) or muted or limiter toggle is off, the limiter
+ * bypasses cleanly (`limiterWet -> 0, limiterDry -> 1`) for 100% bit-transparent audio.
+ * Automatically re-engages whenever `settings.limiter` is enabled and either volume > 100% or
+ * any EQ band has positive gain boost.
+ */
+export function shouldEngageLimiter(settings: AudioSettings): boolean {
+  if (!settings.limiter || settings.muted || !needsWebAudioProcessing(settings)) {
+    return false;
+  }
+  const eqBoosted =
+    clampEqGain(settings.eq.bass) > 0 ||
+    clampEqGain(settings.eq.mid) > 0 ||
+    clampEqGain(settings.eq.treble) > 0;
+  return clampVolume(settings.volume) > 100 || eqBoosted;
 }
 
 /**
@@ -511,15 +554,36 @@ export function reduceAbLoop(
     }
 
     case "set-b": {
-      const aBase = prev.aTime !== null ? prev.aTime : 0;
+      const clampedCur = roundTime(clamp(cur, 0, maxDur));
+
+      // Auto-swap cleanly when user clicks Set B earlier than existing A (e.g. A=30s, Set B at 10s -> A=10s, B=30s)
+      if (prev.aTime !== null && clampedCur < prev.aTime) {
+        let newA = clampedCur;
+        let newB = roundTime(clamp(prev.aTime, 0, maxDur));
+        if (newB - newA < AB_MIN_GAP_SEC) {
+          newA = roundTime(Math.max(0, newB - AB_MIN_GAP_SEC));
+          if (newB - newA < AB_MIN_GAP_SEC) {
+            newB = roundTime(Math.min(maxDur, newA + AB_MIN_GAP_SEC));
+          }
+        }
+        if (newB - newA < 0.2 - 1e-6) {
+          return { state: prev, seekTo: null };
+        }
+        return {
+          state: { aTime: newA, bTime: newB, enabled: true, loopCount: 0 },
+          seekTo: newA,
+        };
+      }
+
+      const aBase = prev.aTime !== null ? roundTime(clamp(prev.aTime, 0, maxDur)) : 0;
       const minB = Math.min(maxDur, aBase + AB_MIN_GAP_SEC);
-      const bTime = roundTime(clamp(Math.max(cur, minB), minB, maxDur));
-      if (bTime <= aBase + 0.05) {
+      const bTime = roundTime(clamp(Math.max(clampedCur, minB), minB, maxDur));
+      if (bTime - aBase < 0.2 - 1e-6) {
         return { state: prev, seekTo: null };
       }
       return {
-        state: { aTime: roundTime(aBase), bTime, enabled: true, loopCount: 0 },
-        seekTo: roundTime(aBase),
+        state: { aTime: aBase, bTime, enabled: true, loopCount: 0 },
+        seekTo: aBase,
       };
     }
 
@@ -543,8 +607,15 @@ export function reduceAbLoop(
     case "nudge-a": {
       if (prev.aTime === null) return { state: prev, seekTo: null };
       const delta = clamp(action.deltaSec, -10, 10);
-      const upper = prev.bTime !== null ? Math.max(0, prev.bTime - AB_MIN_GAP_SEC) : maxDur;
+      const maxAllowableA = Math.max(0, maxDur - AB_MIN_GAP_SEC);
+      const upper =
+        prev.bTime !== null
+          ? Math.max(0, Math.min(maxAllowableA, prev.bTime - AB_MIN_GAP_SEC))
+          : maxAllowableA;
       const nextA = roundTime(clamp(prev.aTime + delta, 0, upper));
+      if (prev.bTime !== null && nextA >= prev.bTime) {
+        return { state: prev, seekTo: null };
+      }
       return {
         state: { ...prev, aTime: nextA },
         seekTo: prev.enabled && cur < nextA ? nextA : null,
@@ -554,8 +625,14 @@ export function reduceAbLoop(
     case "nudge-b": {
       if (prev.bTime === null) return { state: prev, seekTo: null };
       const delta = clamp(action.deltaSec, -10, 10);
-      const lower = prev.aTime !== null ? prev.aTime + AB_MIN_GAP_SEC : AB_MIN_GAP_SEC;
+      const lower = Math.min(
+        maxDur,
+        prev.aTime !== null ? prev.aTime + AB_MIN_GAP_SEC : AB_MIN_GAP_SEC,
+      );
       const nextB = roundTime(clamp(prev.bTime + delta, lower, maxDur));
+      if (prev.aTime !== null && nextB <= prev.aTime) {
+        return { state: prev, seekTo: null };
+      }
       return {
         state: { ...prev, bTime: nextB },
         seekTo: prev.enabled && cur >= nextB && prev.aTime !== null ? prev.aTime : null,

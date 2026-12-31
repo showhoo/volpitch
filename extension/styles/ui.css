@@ -68,7 +68,7 @@
   --radius-sm: 6px;
   --radius-md: 10px;
   --font-sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  --font-mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  --font-mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, "PingFang SC", "Microsoft YaHei", monospace;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -612,6 +612,11 @@ input[type="range"].vp-slider:disabled {
   border-color: var(--border-strong);
 }
 
+.chip-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .chip-btn[aria-pressed="true"] {
   background: var(--color-indigo);
   border-color: var(--color-indigo);
@@ -678,8 +683,8 @@ input[type="range"].vp-slider:disabled {
   list-style: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 4px;
+  justify-content: flex-start;
+  gap: 5px;
   min-height: 18px;
   cursor: pointer;
   user-select: none;
@@ -691,14 +696,26 @@ input[type="range"].vp-slider:disabled {
 
 .drawer-summary::before {
   content: "▸";
-  font-size: 10px;
+  font-size: 11px;
+  line-height: 1;
   color: var(--text-secondary);
-  margin-right: 4px;
+  flex-shrink: 0;
   transition: transform 0.14s ease;
 }
 
 .drawer[open] > .drawer-summary::before {
   transform: rotate(90deg);
+}
+
+.drawer-summary > .tiny-tag {
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 110px;
+}
+
+.drawer:not([open]) > .drawer-summary > .tiny-tag {
+  max-width: 92px;
 }
 
 .drawer-body {
@@ -766,7 +783,8 @@ input[type="range"].vp-slider:disabled {
   left: 0%;
   width: 0%;
   background: var(--color-amber);
-  opacity: 0.72;
+  opacity: 0.45;
+  z-index: 1;
 }
 
 .ab-marker {
@@ -775,6 +793,7 @@ input[type="range"].vp-slider:disabled {
   bottom: 0;
   width: 3px;
   background: var(--color-amber);
+  z-index: 2;
 }
 
 .ab-playhead {
@@ -785,6 +804,7 @@ input[type="range"].vp-slider:disabled {
   left: 0%;
   background: var(--color-cyan);
   box-shadow: 0 0 4px var(--color-cyan);
+  z-index: 3;
 }
 
 .ab-meta-row {
@@ -804,6 +824,17 @@ input[type="range"].vp-slider:disabled {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 4px;
+}
+
+.ab-btn-grid .btn-ghost {
+  border-color: var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.ab-btn-grid .btn-ghost:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
 }
 
 .ab-nudge-row {

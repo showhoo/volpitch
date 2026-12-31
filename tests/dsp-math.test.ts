@@ -24,10 +24,12 @@ import {
   initAudioParam,
   isLiveMediaDuration,
   isPitchBypass,
+  needsWebAudioProcessing,
   reduceAbLoop,
   sanitizeAbLoopAction,
   selectPrimaryMediaIndex,
   semitonesAndCentsToRatio,
+  shouldEngageLimiter,
   smoothAudioParam,
   volumePercentToGain,
   type AudioParamLike,
@@ -43,6 +45,8 @@ import {
 import {
   MAX_SAVED_SITES,
   classifyTabNavigationTransition,
+  createKeyedSerialQueue,
+  createSerialQueue,
   isSupportedPageUrl,
   isTrustedRuntimeSender,
   normalizeHostname,
@@ -50,7 +54,7 @@ import {
   removeTabFromSessionMap,
   serializeSiteProfilesMap,
 } from "../src/shared/storage.js";
-import type { PresetId, SiteProfile } from "../src/shared/types.js";
+import type { AbLoopState, PresetId, SiteProfile } from "../src/shared/types.js";
 
 test("semitonesAndCentsToRatio computes exact equal-temperament ratios and clamps bounds", () => {
   assert.equal(semitonesAndCentsToRatio(0, 0), 1.0);
@@ -620,4 +624,135 @@ test("Round 2 regression: background tab cleanup, SPA vs cross-origin transition
     false,
   );
   assert.equal(isTrustedRuntimeSender(null, "volpitch-ext-id", true), false);
+});
+
+test("Round 3 regression: needsWebAudioProcessing and shouldEngageLimiter enforce lazy zero-hijack & bit-transparent flat bypass", () => {
+  const flat = cloneDefaultSettings();
+  assert.equal(needsWebAudioProcessing(flat), false);
+  assert.equal(shouldEngageLimiter(flat), false);
+
+  // Pure playback speed uses native playbackRate and does NOT require Web Audio hijack
+  assert.equal(needsWebAudioProcessing({ ...flat, speed: 1.5 }), false);
+  assert.equal(needsWebAudioProcessing({ ...flat, speed: 0.75 }), false);
+  assert.equal(shouldEngageLimiter({ ...flat, speed: 1.5 }), false);
+
+  // Each Web Audio DSP control flips needsWebAudioProcessing to true
+  assert.equal(needsWebAudioProcessing({ ...flat, volume: 200 }), true);
+  assert.equal(needsWebAudioProcessing({ ...flat, volume: 50 }), true);
+  assert.equal(needsWebAudioProcessing({ ...flat, muted: true }), true);
+  assert.equal(needsWebAudioProcessing({ ...flat, semitones: -2 }), true);
+  assert.equal(needsWebAudioProcessing({ ...flat, cents: 15 }), true);
+  assert.equal(needsWebAudioProcessing({ ...flat, eq: { bass: 3, mid: 0, treble: 0 } }), true);
+  assert.equal(needsWebAudioProcessing({ ...flat, eq: { bass: 0, mid: -2, treble: 0 } }), true);
+  assert.equal(needsWebAudioProcessing({ ...flat, eq: { bass: 0, mid: 0, treble: 1.5 } }), true);
+  assert.equal(needsWebAudioProcessing({ ...flat, mono: true }), true);
+
+  // Limiter engages ONLY when limiter toggle is ON AND boosting volume > 100% or positive EQ
+  assert.equal(shouldEngageLimiter({ ...flat, volume: 200, limiter: true }), true);
+  assert.equal(shouldEngageLimiter({ ...flat, volume: 200, limiter: false }), false);
+  assert.equal(shouldEngageLimiter({ ...flat, volume: 80, limiter: true }), false);
+  assert.equal(shouldEngageLimiter({ ...flat, volume: 250, muted: true, limiter: true }), false);
+  assert.equal(
+    shouldEngageLimiter({ ...flat, eq: { bass: 4, mid: 0, treble: 0 }, limiter: true }),
+    true,
+  );
+  assert.equal(
+    shouldEngageLimiter({ ...flat, eq: { bass: -4, mid: -2, treble: 0 }, limiter: true }),
+    false,
+  );
+  assert.equal(
+    shouldEngageLimiter({ ...flat, eq: { bass: 0, mid: 3, treble: 0 }, limiter: false }),
+    false,
+  );
+});
+
+test("Round 3 regression: A-B Loop auto-swaps when B < A and never inverts A >= B on boundary nudges", () => {
+  // User sets A at 30s, then seeks back to 10s and clicks Set B -> auto-swaps to A=10s, B=30s
+  let state = createEmptyAbLoop();
+  state = reduceAbLoop(state, { kind: "set-a" }, 30.0, 120.0).state;
+  assert.equal(state.aTime, 30.0);
+
+  const swapped = reduceAbLoop(state, { kind: "set-b" }, 10.0, 120.0);
+  assert.equal(swapped.state.aTime, 10.0);
+  assert.equal(swapped.state.bTime, 30.0);
+  assert.equal(swapped.state.enabled, true);
+  assert.equal(swapped.seekTo, 10.0);
+
+  // Tight auto-swap when B is only 0.1s before A -> enforces >= AB_MIN_GAP_SEC (>= 0.2s)
+  const tight = reduceAbLoop(
+    { aTime: 30.0, bTime: null, enabled: false, loopCount: 0 },
+    { kind: "set-b" },
+    29.9,
+    120.0,
+  );
+  assert.equal(tight.state.enabled, true);
+  assert.ok(tight.state.aTime !== null && tight.state.bTime !== null);
+  assert.ok(tight.state.bTime! - tight.state.aTime! >= 0.2);
+  assert.equal(tight.state.bTime, 30.0);
+  assert.equal(tight.state.aTime, 30.0 - AB_MIN_GAP_SEC);
+
+  // Auto-swap right near start of track (A=0.1s, Set B at 0.0s -> A=0.0, B=0.25s)
+  const nearStart = reduceAbLoop(
+    { aTime: 0.1, bTime: null, enabled: false, loopCount: 0 },
+    { kind: "set-b" },
+    0.0,
+    120.0,
+  );
+  assert.equal(nearStart.state.aTime, 0);
+  assert.equal(nearStart.state.bTime, AB_MIN_GAP_SEC);
+  assert.equal(nearStart.state.enabled, true);
+
+  // Nudging A up or B down across repeated extremes never inverts A >= B
+  let boundaryState: AbLoopState = { aTime: 9.0, bTime: 9.5, enabled: true, loopCount: 0 };
+  for (let i = 0; i < 5; i++) {
+    boundaryState = reduceAbLoop(boundaryState, { kind: "nudge-a", deltaSec: 5.0 }, 9.2, 10.0).state;
+    assert.ok(boundaryState.aTime! < boundaryState.bTime!, "nudge-a must never invert A >= B");
+    boundaryState = reduceAbLoop(boundaryState, { kind: "nudge-b", deltaSec: -5.0 }, 9.2, 10.0).state;
+    assert.ok(boundaryState.aTime! < boundaryState.bTime!, "nudge-b must never invert A >= B");
+    assert.ok(
+      boundaryState.bTime! - boundaryState.aTime! >= AB_MIN_GAP_SEC - 1e-6,
+      "minimum gap must be preserved",
+    );
+  }
+});
+
+test("Round 3 regression: serial and keyed queues prevent concurrent storage/tab race conditions and prune idle keys", async () => {
+  const serial = createSerialQueue();
+  const order: string[] = [];
+
+  const p1 = serial.enqueue(async () => {
+    await new Promise((r) => setTimeout(r, 35));
+    order.push("first");
+    return 1;
+  });
+  const p2 = serial.enqueue(async () => {
+    order.push("error");
+    throw new Error("simulated transient failure");
+  });
+  const p3 = serial.enqueue(async () => {
+    order.push("third");
+    return 3;
+  });
+
+  assert.equal(await p1, 1);
+  await assert.rejects(p2, /simulated transient failure/);
+  assert.equal(await p3, 3);
+  assert.deepEqual(order, ["first", "error", "third"]);
+
+  // Keyed queue serializes rapid shortcut steps per tab without losing increments and prunes closed keys
+  const keyed = createKeyedSerialQueue<number>();
+  let tabVol = 100;
+  const rapidPresses = [1, 2, 3].map((step) =>
+    keyed.enqueue(42, async () => {
+      const read = tabVol;
+      await new Promise((r) => setTimeout(r, step === 1 ? 25 : 5));
+      tabVol = read + 25;
+      return tabVol;
+    }),
+  );
+  const results = await Promise.all(rapidPresses);
+  assert.deepEqual(results, [125, 150, 175]);
+  assert.equal(tabVol, 175);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(keyed.activeKeyCount, 0, "Drained tab keys must be pruned to prevent memory leaks");
 });

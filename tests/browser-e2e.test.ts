@@ -560,10 +560,10 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
     }
     assert.equal(popupReady, true, `Popup page failed to initialize (${popupDebug})`);
 
-    // Wait for popup UI + background scripting.executeScript injection + Web Audio attach to complete
-    let attachedState: any = null;
+    // Wait for popup UI + background scripting.executeScript injection + media discovery (LAZY: AudioContext uninitialized!)
+    let initialState: any = null;
     for (let i = 0; i < 40; i++) {
-      attachedState = await popupCdp.evaluate<any>(
+      initialState = await popupCdp.evaluate<any>(
         `(async () => {
           const tabs = await chrome.tabs.query({});
           const fx = tabs.find((t) => t.url && t.url.startsWith(${JSON.stringify(fixtureUrl)}));
@@ -581,23 +581,37 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
         })()`,
         true,
       );
-      if (attachedState?.state?.status?.attachedCount >= 1) break;
+      if (initialState?.state?.status?.mediaCount >= 1 && initialState?.state?.status?.playing) {
+        break;
+      }
       await sleep(150);
     }
 
-    assert.ok(attachedState?.fxTabId, "Fixture tabId must be resolved");
+    assert.ok(initialState?.fxTabId, "Fixture tabId must be resolved");
     assert.match(
-      attachedState.popupTitle,
+      initialState.popupTitle,
       /^VolPitch/,
-      `Expected localized VolPitch brand title, got ${attachedState.popupTitle}`,
+      `Expected localized VolPitch brand title, got ${initialState.popupTitle}`,
     );
     assert.equal(
-      attachedState.state.status.attachedCount,
+      initialState.state.status.mediaCount,
       1,
-      `Expected Web Audio graph attached to 1 WAV <audio> element, got ${JSON.stringify(attachedState.state.status)}`,
+      `Expected 1 tracked WAV <audio> element, got ${JSON.stringify(initialState.state.status)}`,
     );
-    assert.equal(attachedState.state.status.corsDegraded, false);
-    assert.equal(attachedState.state.status.pitchActive, false, "Pitch bypass should start at 0st");
+    assert.equal(initialState.state.status.playing, true, "WAV audio must report playing");
+    // Round 3 Lazy Zero-Hijack assertion: flat default settings MUST keep AudioContext uninitialized!
+    assert.equal(
+      initialState.state.status.attachedCount,
+      0,
+      `Flat default popup open must NOT hijack Web Audio (expected attachedCount=0, got ${JSON.stringify(initialState.state.status)})`,
+    );
+    assert.equal(
+      initialState.state.status.audioContextState,
+      "uninitialized",
+      `Expected lazy uninitialized AudioContext on flat open, got ${initialState.state.status.audioContextState}`,
+    );
+    assert.equal(initialState.state.status.corsDegraded, false);
+    assert.equal(initialState.state.status.pitchActive, false, "Pitch bypass should start at 0st");
 
     // Verify live EN <-> zh-CN switch, 3-state theme cycle, ZERO Chrome 600px overflow,
     // ZERO horizontal overflow at 380px & 340px, and ZERO truncated preset labels in both locales!
@@ -743,9 +757,10 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
     assert.equal(themeCycle.themeAfter1, "light");
     assert.equal(themeCycle.themeAfter2, "dark");
 
-    const fxTabId: number = attachedState.fxTabId;
+    const fxTabId: number = initialState.fxTabId;
 
     // 1. Apply 300% Volume Boost + +4 Semitones Pitch Shift + 1.5x Speed via REAL popup controls & background!
+    //    Explicitly verifies lazy Web Audio transition: uninitialized -> running (attachedCount 0 -> 1)!
     const boosted = await popupCdp.evaluate<any>(
       `(async () => {
         // Click 300% quick volume button in popup UI
@@ -785,6 +800,11 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
     assert.equal(boosted.state.settings.semitones, 4);
     assert.equal(boosted.state.settings.speed, 1.5);
     assert.equal(
+      boosted.state.status.attachedCount,
+      1,
+      "Lazy Web Audio graph must attach immediately upon boosting volume/pitch",
+    );
+    assert.equal(
       boosted.state.status.pitchActive,
       true,
       "4-phase Hann pitch shifter graph must engage cleanly at +4st",
@@ -792,7 +812,7 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
     assert.equal(
       boosted.state.status.audioContextState,
       "running",
-      "AudioContext must be running while WAV audio plays",
+      "AudioContext must transition from uninitialized to running while WAV audio plays",
     );
 
     // Verify directly on the fixture page DOM that <audio> has playbackRate === 1.5 & preservesPitch === true
