@@ -1,10 +1,10 @@
 /**
- * VolPitch Per-Site Memory & Preferences Persistence (`src/shared/storage.ts`).
- * Uses `storage.local` with strict schema sanitization and prototype-pollution defense.
+ * VolPitch Per-Site Memory, Preferences Persistence & Security Validation (`src/shared/storage.ts`).
+ * Uses `storage.local` with strict schema sanitization, sender verification, and prototype-pollution defense.
  */
 
 import { sanitizeAudioSettings } from "./presets.js";
-import type { AudioSettings, SiteProfile, UiPreferences, VolPitchLanguage } from "./types.js";
+import type { AbLoopState, AudioSettings, SiteProfile, UiPreferences, VolPitchLanguage } from "./types.js";
 
 export const SITE_PROFILES_STORAGE_KEY = "volpitch_site_profiles_v1";
 export const UI_PREFS_STORAGE_KEY = "volpitch_ui_prefs_v1";
@@ -16,6 +16,85 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 function getStorageLocal(): any {
   const g = globalThis as Record<string, any>;
   return g.browser?.storage?.local ?? g.chrome?.storage?.local ?? null;
+}
+
+export interface RuntimeSenderLike {
+  id?: string;
+  url?: string;
+  tab?: { id?: number };
+}
+
+/**
+ * Strictly validates that an incoming `runtime.onMessage` sender belongs to this extension.
+ * When `requireExtensionPage` is true, also blocks messages originating from arbitrary web tabs.
+ */
+export function isTrustedRuntimeSender(
+  sender: RuntimeSenderLike | null | undefined,
+  expectedExtensionId: string | null | undefined,
+  requireExtensionPage = false,
+): boolean {
+  if (!sender || typeof sender !== "object") return false;
+  if (expectedExtensionId && sender.id !== expectedExtensionId) {
+    return false;
+  }
+  if (requireExtensionPage) {
+    if (sender.url && !/^(?:chrome-extension|moz-extension):\/\//i.test(sender.url)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface StoredTabSessionEntry {
+  settings: AudioSettings;
+  abLoop: AbLoopState;
+  hostname?: string | null;
+  updatedAt: number;
+}
+
+/**
+ * Pure helper to remove a closed tab ID from a session map without mutating caller input.
+ */
+export function removeTabFromSessionMap(
+  map: Record<string, StoredTabSessionEntry>,
+  tabId: number,
+): Record<string, StoredTabSessionEntry> {
+  const next: Record<string, StoredTabSessionEntry> = {};
+  const targetKey = String(tabId);
+  for (const [k, v] of Object.entries(map)) {
+    if (k !== targetKey && !FORBIDDEN_KEYS.has(k)) {
+      next[k] = v;
+    }
+  }
+  return next;
+}
+
+/**
+ * Determines how `tabs.onUpdated` should handle a navigation event on a tab:
+ *  - "apply-profile": destination host has a user-remembered profile
+ *  - "clear-stale": tab navigated cross-origin away from an adjusted unremembered host
+ *  - "reapply-session": same-origin SPA navigation on an already-adjusted tab
+ *  - "noop": unremembered ordinary tab (0-byte idle overhead!)
+ */
+export function classifyTabNavigationTransition(input: {
+  previousHostname: string | null | undefined;
+  newHostname: string | null;
+  hasRememberedProfile: boolean;
+  hasActiveSession: boolean;
+}): "apply-profile" | "clear-stale" | "reapply-session" | "noop" {
+  if (!input.newHostname) {
+    return input.hasActiveSession ? "clear-stale" : "noop";
+  }
+  if (input.hasRememberedProfile) {
+    return "apply-profile";
+  }
+  if (input.hasActiveSession) {
+    if (input.previousHostname && input.previousHostname !== input.newHostname) {
+      return "clear-stale";
+    }
+    return "reapply-session";
+  }
+  return "noop";
 }
 
 /**
@@ -34,7 +113,6 @@ export function normalizeHostname(urlOrHost: string | null | undefined): string 
     }
     const host = parsed.hostname.toLowerCase();
     if (!host || host.length > 253 || FORBIDDEN_KEYS.has(host)) return null;
-    // Reject obvious invalid characters
     if (!/^[a-z0-9.-]+$|^\[[0-9a-f:]+\]$/.test(host)) return null;
     return host;
   } catch {

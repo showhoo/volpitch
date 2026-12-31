@@ -200,6 +200,24 @@ test("Zero eval, new Function, innerHTML, AudioWorklet, inline scripts, or remot
   }
 });
 
+test("Zero direct AudioParam .value = mutations in Web Audio DSP source files", () => {
+  const dspFiles = [
+    path.join(root, "src", "audio", "pitch-shifter.ts"),
+    path.join(root, "src", "content", "audio-controller.ts"),
+  ];
+  const directParamAssignRe =
+    /\.(?:gain|delayTime|playbackRate|frequency|Q|threshold|knee|ratio|attack|release)\.value\s*=/;
+
+  for (const file of dspFiles) {
+    const src = fs.readFileSync(file, "utf8");
+    assert.equal(
+      directParamAssignRe.test(src),
+      false,
+      `Found abrupt direct AudioParam .value = assignment in ${path.relative(root, file)}; use initAudioParam/smoothAudioParam instead`,
+    );
+  }
+});
+
 test("Packaged .xpi, -source.zip, and chromium .zip archives exist and verify CRC32 integrity", () => {
   const xpiPath = path.join(distExt, "volpitch-firefox-0.1.0.xpi");
   const srcZipPath = path.join(distExt, "volpitch-firefox-0.1.0-source.zip");

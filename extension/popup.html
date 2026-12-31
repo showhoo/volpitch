@@ -10,7 +10,7 @@
 <body class="popup-body">
   <header class="topbar">
     <div class="brand-group">
-      <img src="icons/icon-32.png" alt="VolPitch icon" width="24" height="24">
+      <img src="icons/icon-32.png" alt="VolPitch icon" width="22" height="22">
       <div class="brand-text">
         <span id="brand-title" class="brand-title">VolPitch</span>
         <span id="brand-badge" class="brand-badge">Local DSP</span>
@@ -24,21 +24,24 @@
   </header>
 
   <main id="workbench-main" class="workbench">
-    <div id="notice-banner" class="notice-banner" hidden></div>
+    <div id="notice-banner" class="notice-banner" hidden>
+      <span id="notice-text" class="notice-text"></span>
+      <button type="button" id="grant-perm-btn" class="btn btn-xs btn-primary" hidden>Grant Site Access</button>
+    </div>
 
     <!-- Live VU Meter + Volume Booster -->
     <section class="card card-hero" aria-labelledby="lbl-volume">
-      <div class="meter-row">
-        <canvas id="vu-canvas" class="vu-canvas" width="260" height="14" aria-hidden="true"></canvas>
-        <span id="meter-db" class="meter-db">Silent</span>
-      </div>
-
       <div class="control-head">
         <label id="lbl-volume" for="volume-slider" class="control-title">Volume Boost</label>
         <div class="value-actions">
           <button type="button" id="mute-btn" class="btn btn-xs" aria-pressed="false">Mute</button>
           <output id="volume-readout" for="volume-slider" class="readout readout-lg">100%</output>
         </div>
+      </div>
+
+      <div class="meter-row">
+        <canvas id="vu-canvas" class="vu-canvas" width="260" height="10" aria-hidden="true"></canvas>
+        <span id="meter-db" class="meter-db">Silent</span>
       </div>
 
       <input
@@ -122,101 +125,104 @@
       </div>
     </section>
 
-    <!-- Sound Presets -->
+    <!-- Sound Presets (5 balanced chips, zero truncation) -->
     <section class="card card-compact" aria-labelledby="lbl-presets">
-      <div class="control-head">
-        <span id="lbl-presets" class="control-title">Sound Presets</span>
+      <div class="presets-inline">
+        <span id="lbl-presets" class="control-title presets-label">Presets</span>
+        <div class="chip-row chip-row-5" id="presets-row" role="group" aria-label="Sound presets"></div>
       </div>
-      <div class="chip-row chip-row-5" id="presets-row" role="group" aria-label="Sound presets"></div>
     </section>
 
-    <!-- Collapsible 3-Band EQ & Safety Drawer -->
-    <details id="eq-drawer" class="drawer card card-compact">
-      <summary class="drawer-summary">
-        <span id="lbl-eq-drawer" class="control-title">3-Band EQ &amp; Safety</span>
-        <span id="eq-summary-badge" class="tiny-tag">0 / 0 / 0 dB</span>
-      </summary>
-      <div class="drawer-body">
-        <div class="eq-band">
-          <label id="lbl-eq-bass" for="eq-bass" class="sub-label">Bass 120Hz</label>
-          <input type="range" id="eq-bass" class="vp-slider" min="-12" max="12" step="0.5" value="0">
-          <output id="val-eq-bass" for="eq-bass" class="mono-val">0 dB</output>
+    <!-- Collapsible Drawers: side-by-side when collapsed, auto full-width when [open] -->
+    <div class="drawers-grid">
+      <details id="eq-drawer" class="drawer card card-compact">
+        <summary class="drawer-summary">
+          <span id="lbl-eq-drawer" class="control-title">3-Band EQ</span>
+          <span id="eq-summary-badge" class="tiny-tag">0/0/0</span>
+        </summary>
+        <div class="drawer-body">
+          <div class="eq-band">
+            <label id="lbl-eq-bass" for="eq-bass" class="sub-label">Bass 120Hz</label>
+            <input type="range" id="eq-bass" class="vp-slider" min="-12" max="12" step="0.5" value="0">
+            <output id="val-eq-bass" for="eq-bass" class="mono-val">0 dB</output>
+          </div>
+          <div class="eq-band">
+            <label id="lbl-eq-mid" for="eq-mid" class="sub-label">Mid 1kHz</label>
+            <input type="range" id="eq-mid" class="vp-slider" min="-12" max="12" step="0.5" value="0">
+            <output id="val-eq-mid" for="eq-mid" class="mono-val">0 dB</output>
+          </div>
+          <div class="eq-band">
+            <label id="lbl-eq-treble" for="eq-treble" class="sub-label">Treble 6kHz</label>
+            <input type="range" id="eq-treble" class="vp-slider" min="-12" max="12" step="0.5" value="0">
+            <output id="val-eq-treble" for="eq-treble" class="mono-val">0 dB</output>
+          </div>
+          <div class="toggle-pair">
+            <label class="check-row" for="chk-mono">
+              <input type="checkbox" id="chk-mono">
+              <span id="lbl-mono">Mono Mix</span>
+            </label>
+            <label class="check-row" for="chk-limiter">
+              <input type="checkbox" id="chk-limiter" checked>
+              <span id="lbl-limiter">Soft Limiter (Anti-Clip)</span>
+            </label>
+          </div>
         </div>
-        <div class="eq-band">
-          <label id="lbl-eq-mid" for="eq-mid" class="sub-label">Mid 1kHz</label>
-          <input type="range" id="eq-mid" class="vp-slider" min="-12" max="12" step="0.5" value="0">
-          <output id="val-eq-mid" for="eq-mid" class="mono-val">0 dB</output>
-        </div>
-        <div class="eq-band">
-          <label id="lbl-eq-treble" for="eq-treble" class="sub-label">Treble 6kHz</label>
-          <input type="range" id="eq-treble" class="vp-slider" min="-12" max="12" step="0.5" value="0">
-          <output id="val-eq-treble" for="eq-treble" class="mono-val">0 dB</output>
-        </div>
-        <div class="toggle-pair">
-          <label class="check-row" for="chk-mono">
-            <input type="checkbox" id="chk-mono">
-            <span id="lbl-mono">Mono Mix</span>
-          </label>
-          <label class="check-row" for="chk-limiter">
-            <input type="checkbox" id="chk-limiter" checked>
-            <span id="lbl-limiter">Soft Limiter (Anti-Clip)</span>
-          </label>
-        </div>
-      </div>
-    </details>
+      </details>
 
-    <!-- Collapsible A-B Loop Practice Drawer -->
-    <details id="ab-drawer" class="drawer card card-compact">
-      <summary class="drawer-summary">
-        <span id="lbl-ab-drawer" class="control-title">A–B Practice Loop</span>
-        <span id="ab-summary-badge" class="tiny-tag">--:-- → --:--</span>
-      </summary>
-      <div class="drawer-body">
-        <div class="ab-track" aria-hidden="true">
-          <div id="ab-range-bar" class="ab-range-bar"></div>
-          <div id="ab-playhead" class="ab-playhead"></div>
+      <details id="ab-drawer" class="drawer card card-compact">
+        <summary class="drawer-summary">
+          <span id="lbl-ab-drawer" class="control-title">A–B Loop</span>
+          <span id="ab-summary-badge" class="tiny-tag">--:--</span>
+        </summary>
+        <div class="drawer-body">
+          <div class="ab-track" role="presentation">
+            <div id="ab-range-bar" class="ab-range-bar"></div>
+            <div id="ab-marker-a" class="ab-marker ab-marker-a" hidden></div>
+            <div id="ab-marker-b" class="ab-marker ab-marker-b" hidden></div>
+            <div id="ab-playhead" class="ab-playhead"></div>
+          </div>
+          <div class="ab-meta-row">
+            <span id="ab-time-readout" class="mono-meta">A --:-- · B --:--</span>
+            <span id="ab-loop-count" class="tiny-tag">Loops: 0</span>
+          </div>
+          <div class="ab-btn-grid">
+            <button type="button" id="ab-set-a" class="btn btn-xs">Set A</button>
+            <button type="button" id="ab-set-b" class="btn btn-xs">Set B</button>
+            <button type="button" id="ab-toggle" class="btn btn-xs btn-primary" aria-pressed="false">Loop Off</button>
+            <button type="button" id="ab-jump-a" class="btn btn-xs">Jump A</button>
+            <button type="button" id="ab-clear" class="btn btn-xs btn-ghost">Clear</button>
+          </div>
+          <div class="ab-nudge-row">
+            <button type="button" id="ab-a-minus" class="btn btn-xxs">A −0.5s</button>
+            <button type="button" id="ab-a-plus" class="btn btn-xxs">A +0.5s</button>
+            <button type="button" id="ab-b-minus" class="btn btn-xxs">B −0.5s</button>
+            <button type="button" id="ab-b-plus" class="btn btn-xxs">B +0.5s</button>
+          </div>
         </div>
-        <div class="ab-meta-row">
-          <span id="ab-time-readout" class="mono-meta">A --:-- · B --:--</span>
-          <span id="ab-loop-count" class="tiny-tag">Loops: 0</span>
-        </div>
-        <div class="ab-btn-grid">
-          <button type="button" id="ab-set-a" class="btn btn-xs">Set A</button>
-          <button type="button" id="ab-set-b" class="btn btn-xs">Set B</button>
-          <button type="button" id="ab-toggle" class="btn btn-xs btn-primary" aria-pressed="false">Loop Off</button>
-          <button type="button" id="ab-jump-a" class="btn btn-xs">Jump A</button>
-          <button type="button" id="ab-clear" class="btn btn-xs btn-ghost">Clear</button>
-        </div>
-        <div class="ab-nudge-row">
-          <button type="button" id="ab-a-minus" class="btn btn-xxs">A −0.5s</button>
-          <button type="button" id="ab-a-plus" class="btn btn-xxs">A +0.5s</button>
-          <button type="button" id="ab-b-minus" class="btn btn-xxs">B −0.5s</button>
-          <button type="button" id="ab-b-plus" class="btn btn-xxs">B +0.5s</button>
-        </div>
-      </div>
-    </details>
+      </details>
+    </div>
 
-    <!-- Active Audio Tabs Switcher -->
-    <section class="card card-compact" aria-labelledby="lbl-audio-tabs">
+    <!-- Active Audio Tabs Switcher (auto-hidden when 0 other audible/controlled tabs exist) -->
+    <section id="audio-tabs-card" class="card card-compact" aria-labelledby="lbl-audio-tabs" hidden>
       <div class="control-head">
         <span id="lbl-audio-tabs" class="control-title">Active Audio Tabs</span>
+        <span id="audio-tabs-count" class="tiny-tag">0</span>
       </div>
       <ul id="audio-tabs-list" class="tabs-list"></ul>
     </section>
-
-    <!-- Per-Site Remember Toggle -->
-    <section class="site-footer-card">
-      <label class="check-row" for="chk-remember-site">
-        <input type="checkbox" id="chk-remember-site">
-        <span id="lbl-remember-site">Remember settings for this site</span>
-      </label>
-      <span id="site-hostname-pill" class="hostname-pill"></span>
-    </section>
   </main>
 
-  <footer class="bottom-bar">
-    <div id="live-status" role="status" aria-live="polite" class="live-status"></div>
-    <span id="shortcut-hint" class="muted-hint">R reset · Alt+Shift+A</span>
+  <!-- Unified Compact Footer: Per-Site Memory + Shortcut Hint -->
+  <footer class="site-footer-bar">
+    <label class="check-row remember-label" for="chk-remember-site">
+      <input type="checkbox" id="chk-remember-site">
+      <span id="lbl-remember-site">Remember site</span>
+      <span id="site-hostname-pill" class="hostname-pill"></span>
+    </label>
+    <div class="footer-right">
+      <span id="live-status" role="status" aria-live="polite" class="live-status"></span>
+      <span id="shortcut-hint" class="muted-hint">R reset</span>
+    </div>
   </footer>
 
   <script type="module" src="popup.js"></script>

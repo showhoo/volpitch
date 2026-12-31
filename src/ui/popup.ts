@@ -1,10 +1,12 @@
 /**
  * VolPitch Popup Workbench Controller (`src/ui/popup.ts`).
  *
- * Tactile, zero-innerHTML audio control panel for Firefox Desktop, Firefox Android 142+,
- * and Chrome/Edge 120+. Features live Canvas VU meter, 0–600% volume booster,
- * 4-phase Hann pitch shifter, tempo control, 5 presets, 3-band EQ, A-B practice loop,
- * multi-tab audio switcher, per-site memory, 3-state theme, and instant EN / zh-CN toggle.
+ * Compact, zero-innerHTML audio control panel (<= 565px idle height for Chrome's 600px ceiling;
+ * responsive down to 320px for Firefox Android 142+). Features live Canvas VU meter,
+ * 0–600% volume booster, 4-phase Hann pitch shifter, tempo control, 5 presets, 3-band EQ,
+ * A-B practice loop with visual progress timeline & live-stream guard, smart auto-collapsing
+ * active audio tabs bar, Firefox MV3 host-permission recovery, per-site memory, 3-state theme,
+ * and instant EN / zh-CN toggle.
  */
 
 import {
@@ -23,6 +25,7 @@ import {
   detectDefaultLanguage,
   formatThemeButtonLabel,
   presetLabel,
+  requestHostPermissionsSync,
   sendRuntimeMessage,
   uiText,
 } from "../shared/platform.js";
@@ -66,6 +69,7 @@ class VolPitchPopupApp {
   private tabId = -1;
   private hostname: string | null = null;
   private supported = true;
+  private hostPermissionMissing = false;
   private rememberSite = false;
   private settings: AudioSettings = cloneDefaultSettings();
   private status: MediaStatusSnapshot = {
@@ -74,6 +78,7 @@ class VolPitchPopupApp {
     corsDegradedCount: 0,
     corsDegraded: false,
     playing: false,
+    isLiveStream: false,
     currentTime: 0,
     duration: 0,
     audioContextState: "uninitialized",
@@ -87,6 +92,7 @@ class VolPitchPopupApp {
   private peakHoldFrames = 0;
   private pollTimer: number | null = null;
   private pushDebounceTimer: number | null = null;
+  private statusClearTimer: number | null = null;
 
   // Cached DOM references
   private readonly brandTitle = byId<HTMLSpanElement>("brand-title");
@@ -95,6 +101,8 @@ class VolPitchPopupApp {
   private readonly langBtn = byId<HTMLButtonElement>("lang-btn");
   private readonly resetBtn = byId<HTMLButtonElement>("reset-btn");
   private readonly noticeBanner = byId<HTMLDivElement>("notice-banner");
+  private readonly noticeText = byId<HTMLSpanElement>("notice-text");
+  private readonly grantPermBtn = byId<HTMLButtonElement>("grant-perm-btn");
   private readonly vuCanvas = byId<HTMLCanvasElement>("vu-canvas");
   private readonly meterDb = byId<HTMLSpanElement>("meter-db");
 
@@ -145,6 +153,8 @@ class VolPitchPopupApp {
   private readonly lblAbDrawer = byId<HTMLSpanElement>("lbl-ab-drawer");
   private readonly abSummaryBadge = byId<HTMLSpanElement>("ab-summary-badge");
   private readonly abRangeBar = byId<HTMLDivElement>("ab-range-bar");
+  private readonly abMarkerA = byId<HTMLDivElement>("ab-marker-a");
+  private readonly abMarkerB = byId<HTMLDivElement>("ab-marker-b");
   private readonly abPlayhead = byId<HTMLDivElement>("ab-playhead");
   private readonly abTimeReadout = byId<HTMLSpanElement>("ab-time-readout");
   private readonly abLoopCount = byId<HTMLSpanElement>("ab-loop-count");
@@ -158,6 +168,8 @@ class VolPitchPopupApp {
   private readonly abBMinus = byId<HTMLButtonElement>("ab-b-minus");
   private readonly abBPlus = byId<HTMLButtonElement>("ab-b-plus");
 
+  private readonly audioTabsCard = byId<HTMLElement>("audio-tabs-card");
+  private readonly audioTabsCount = byId<HTMLSpanElement>("audio-tabs-count");
   private readonly lblAudioTabs = byId<HTMLSpanElement>("lbl-audio-tabs");
   private readonly audioTabsList = byId<HTMLUListElement>("audio-tabs-list");
   private readonly chkRememberSite = byId<HTMLInputElement>("chk-remember-site");
@@ -188,6 +200,15 @@ class VolPitchPopupApp {
 
   private setLiveStatus(text: string): void {
     this.liveStatus.textContent = text;
+    if (this.statusClearTimer !== null) {
+      window.clearTimeout(this.statusClearTimer);
+    }
+    if (text) {
+      this.statusClearTimer = window.setTimeout(() => {
+        this.liveStatus.textContent = "";
+        this.statusClearTimer = null;
+      }, 2800);
+    }
   }
 
   private bindEvents(): void {
@@ -204,6 +225,16 @@ class VolPitchPopupApp {
       this.renderControls();
       this.renderAudioTabs();
       await saveUiPreferences(this.prefs);
+    });
+
+    // Synchronous user-gesture call (zero await before permissions.request!)
+    this.grantPermBtn.addEventListener("click", () => {
+      const reqPromise = requestHostPermissionsSync();
+      void reqPromise.then(async (granted) => {
+        if (granted) {
+          await this.refreshState(this.tabId >= 0 ? this.tabId : undefined);
+        }
+      });
     });
 
     this.resetBtn.addEventListener("click", () => {
@@ -267,7 +298,9 @@ class VolPitchPopupApp {
       this.updateSettings({ speed, presetId: "custom" }, false);
     });
     this.speedQuickRow.addEventListener("click", (ev) => {
-      const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button[data-speed]");
+      const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>(
+        "button[data-speed]",
+      );
       if (!btn) return;
       const speed = clampSpeed(Number(btn.dataset.speed));
       this.updateSettings({ speed, presetId: "custom" }, true);
@@ -344,14 +377,29 @@ class VolPitchPopupApp {
       );
     });
 
-    // Global R shortcut inside popup to reset all
+    // Global keyboard shortcuts inside popup: R = reset all, ArrowUp/ArrowDown when not focused on slider = ±10% volume
     document.addEventListener("keydown", (ev) => {
       if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
-      const tag = (ev.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" && (ev.target as HTMLInputElement).type === "text") return;
+      const target = ev.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "TEXTAREA" || (tag === "INPUT" && (target as HTMLInputElement).type !== "checkbox")) {
+        if (ev.key === "r" || ev.key === "R") {
+          // Allow R reset even when focused on a range slider!
+          if (tag === "INPUT" && (target as HTMLInputElement).type === "range") {
+            ev.preventDefault();
+            void this.handleResetAll();
+          }
+        }
+        return;
+      }
       if (ev.key === "r" || ev.key === "R") {
         ev.preventDefault();
         void this.handleResetAll();
+      } else if ((ev.key === "ArrowUp" || ev.key === "ArrowDown") && this.supported && !this.hostPermissionMissing) {
+        ev.preventDefault();
+        const delta = ev.key === "ArrowUp" ? 10 : -10;
+        const nextVol = clampVolume(this.settings.volume + delta);
+        this.updateSettings({ volume: nextVol, muted: nextVol === 0, presetId: "custom" }, true);
       }
     });
 
@@ -377,6 +425,7 @@ class VolPitchPopupApp {
 
     this.resetBtn.textContent = this.t("resetAll");
     this.resetBtn.title = this.t("resetAllTitle");
+    this.grantPermBtn.textContent = this.t("grantHostPerm");
 
     this.lblVolume.textContent = this.t("volumeLabel");
     this.lblPitch.textContent = this.t("pitchLabel");
@@ -405,6 +454,7 @@ class VolPitchPopupApp {
   }
 
   private renderPresetsRow(): void {
+    const disabled = !this.supported || this.hostPermissionMissing;
     clearChildren(this.presetsRow);
     for (const id of PRESET_ORDER) {
       const active = this.settings.presetId === id;
@@ -412,7 +462,7 @@ class VolPitchPopupApp {
         type: "button",
         className: "chip-btn",
         text: presetLabel(this.prefs.language, id),
-        disabled: !this.supported,
+        disabled,
         attrs: { "aria-pressed": String(active) },
         on: {
           click: () => {
@@ -428,22 +478,28 @@ class VolPitchPopupApp {
   }
 
   private renderControls(): void {
-    const disabled = !this.supported;
+    const disabled = !this.supported || this.hostPermissionMissing;
     const dspBlockedByCors = this.status.corsDegraded;
 
-    // Notice banner priority: unsupported page > CORS protection > no media
+    // Notice banner priority: unsupported page > revoked host perm > CORS protection > subtle no-media hint
+    this.grantPermBtn.hidden = true;
     if (!this.supported) {
       this.noticeBanner.hidden = false;
       this.noticeBanner.dataset.tone = "warn";
-      this.noticeBanner.textContent = this.t("unsupportedPage");
+      this.noticeText.textContent = this.t("unsupportedPage");
+    } else if (this.hostPermissionMissing) {
+      this.noticeBanner.hidden = false;
+      this.noticeBanner.dataset.tone = "warn";
+      this.noticeText.textContent = this.t("hostPermNotice");
+      this.grantPermBtn.hidden = false;
     } else if (dspBlockedByCors) {
       this.noticeBanner.hidden = false;
       this.noticeBanner.dataset.tone = "warn";
-      this.noticeBanner.textContent = this.t("corsWarning");
+      this.noticeText.textContent = this.t("corsWarning");
     } else if (this.status.mediaCount === 0) {
       this.noticeBanner.hidden = false;
       this.noticeBanner.dataset.tone = "info";
-      this.noticeBanner.textContent = this.t("noMediaDetected");
+      this.noticeText.textContent = this.t("noMediaDetected");
     } else {
       this.noticeBanner.hidden = true;
     }
@@ -525,7 +581,7 @@ class VolPitchPopupApp {
     this.valEqBass.textContent = fmtDb(this.settings.eq.bass);
     this.valEqMid.textContent = fmtDb(this.settings.eq.mid);
     this.valEqTreble.textContent = fmtDb(this.settings.eq.treble);
-    this.eqSummaryBadge.textContent = `${this.settings.eq.bass} / ${this.settings.eq.mid} / ${this.settings.eq.treble} dB`;
+    this.eqSummaryBadge.textContent = `${this.settings.eq.bass}/${this.settings.eq.mid}/${this.settings.eq.treble}`;
 
     this.chkMono.disabled = eqDisabled;
     this.chkMono.checked = this.settings.mono;
@@ -538,38 +594,64 @@ class VolPitchPopupApp {
     // Remember for site
     this.chkRememberSite.disabled = disabled || !this.hostname;
     this.chkRememberSite.checked = this.rememberSite;
-    this.siteHostnamePill.textContent = this.hostname ?? "—";
+    this.siteHostnamePill.textContent = this.hostname ? `· ${this.hostname}` : "";
     this.resetBtn.disabled = disabled;
   }
 
   private renderAbLoop(): void {
     const ab = this.status.abLoop;
-    const hasMedia = this.supported && this.status.mediaCount > 0;
+    const isLive = this.status.isLiveStream;
+    const hasSeekableMedia =
+      this.supported && !this.hostPermissionMissing && this.status.mediaCount > 0 && !isLive;
     const hasBoth = ab.aTime !== null && ab.bTime !== null;
 
-    const aStr = formatTimeSec(ab.aTime);
-    const bStr = formatTimeSec(ab.bTime);
-    this.abSummaryBadge.textContent = `${aStr} → ${bStr}`;
-    this.abTimeReadout.textContent = `A ${aStr} · B ${bStr}`;
-    this.abLoopCount.textContent = `${this.t("abLoops")}: ${ab.loopCount}`;
+    if (isLive) {
+      this.abSummaryBadge.textContent = this.t("abLiveBadge");
+      this.abTimeReadout.textContent = this.t("abLiveStream");
+      this.abLoopCount.textContent = `${this.t("abLoops")}: 0`;
+    } else {
+      const aStr = formatTimeSec(ab.aTime);
+      const bStr = formatTimeSec(ab.bTime);
+      this.abSummaryBadge.textContent =
+        ab.aTime !== null && ab.bTime !== null ? `${aStr}→${bStr}` : "--:--";
+      this.abTimeReadout.textContent = `A ${aStr} · B ${bStr}`;
+      this.abLoopCount.textContent = `${this.t("abLoops")}: ${ab.loopCount}`;
+    }
 
-    this.abSetA.disabled = !hasMedia;
-    this.abSetB.disabled = !hasMedia;
-    this.abToggle.disabled = !hasMedia || !hasBoth;
-    this.abToggle.setAttribute("aria-pressed", String(ab.enabled));
+    this.abSetA.disabled = !hasSeekableMedia;
+    this.abSetB.disabled = !hasSeekableMedia;
+    this.abToggle.disabled = !hasSeekableMedia || !hasBoth;
+    this.abToggle.setAttribute("aria-pressed", String(ab.enabled && hasSeekableMedia));
     this.abToggle.textContent = ab.enabled ? this.t("abToggleOn") : this.t("abToggleOff");
-    this.abJumpA.disabled = !hasMedia || ab.aTime === null;
-    this.abClear.disabled = !hasMedia || (ab.aTime === null && ab.bTime === null);
+    this.abJumpA.disabled = !hasSeekableMedia || ab.aTime === null;
+    this.abClear.disabled = !hasSeekableMedia || (ab.aTime === null && ab.bTime === null);
 
-    this.abAMinus.disabled = !hasMedia || ab.aTime === null;
-    this.abAPlus.disabled = !hasMedia || ab.aTime === null;
-    this.abBMinus.disabled = !hasMedia || ab.bTime === null;
-    this.abBPlus.disabled = !hasMedia || ab.bTime === null;
+    this.abAMinus.disabled = !hasSeekableMedia || ab.aTime === null;
+    this.abAPlus.disabled = !hasSeekableMedia || ab.aTime === null;
+    this.abBMinus.disabled = !hasSeekableMedia || ab.bTime === null;
+    this.abBPlus.disabled = !hasSeekableMedia || ab.bTime === null;
 
-    const dur = this.status.duration > 0 ? this.status.duration : 0;
+    const dur = !isLive && this.status.duration > 0 ? this.status.duration : 0;
     if (dur > 0) {
       const playPct = Math.min(100, Math.max(0, (this.status.currentTime / dur) * 100));
       this.abPlayhead.style.left = `${playPct.toFixed(2)}%`;
+
+      if (ab.aTime !== null) {
+        const leftPct = Math.min(100, Math.max(0, (ab.aTime / dur) * 100));
+        this.abMarkerA.hidden = false;
+        this.abMarkerA.style.left = `${leftPct.toFixed(2)}%`;
+      } else {
+        this.abMarkerA.hidden = true;
+      }
+
+      if (ab.bTime !== null) {
+        const rightPct = Math.min(100, Math.max(0, (ab.bTime / dur) * 100));
+        this.abMarkerB.hidden = false;
+        this.abMarkerB.style.left = `${rightPct.toFixed(2)}%`;
+      } else {
+        this.abMarkerB.hidden = true;
+      }
+
       if (ab.aTime !== null && ab.bTime !== null) {
         const leftPct = Math.min(100, Math.max(0, (ab.aTime / dur) * 100));
         const rightPct = Math.min(100, Math.max(leftPct, (ab.bTime / dur) * 100));
@@ -581,17 +663,23 @@ class VolPitchPopupApp {
     } else {
       this.abPlayhead.style.left = "0%";
       this.abRangeBar.style.width = "0%";
+      this.abMarkerA.hidden = true;
+      this.abMarkerB.hidden = true;
     }
   }
 
   private renderAudioTabs(): void {
-    clearChildren(this.audioTabsList);
-    if (this.audioTabs.length === 0) {
-      this.audioTabsList.appendChild(
-        el("li", { className: "muted-hint", text: this.t("audioTabsEmpty") }),
-      );
+    // Auto-collapse entire Active Audio Tabs card when 0 other tabs are audible/controlled
+    const otherActiveTabs = this.audioTabs.filter((t) => !t.active);
+    if (otherActiveTabs.length === 0) {
+      this.audioTabsCard.hidden = true;
+      clearChildren(this.audioTabsList);
       return;
     }
+
+    this.audioTabsCard.hidden = false;
+    this.audioTabsCount.textContent = String(this.audioTabs.length);
+    clearChildren(this.audioTabsList);
 
     for (const tab of this.audioTabs) {
       const focusBtn = el(
@@ -681,13 +769,13 @@ class VolPitchPopupApp {
       } else {
         ctx.fillStyle = "rgba(148, 163, 184, 0.22)";
       }
-      ctx.fillRect(x, 2, Math.max(1, segW), h - 4);
+      ctx.fillRect(x, 1, Math.max(1, segW), h - 2);
     }
 
     if (this.peakHold > 0.02) {
       const px = Math.min(w - 3, Math.max(2, Math.round(this.peakHold * (w - 4))));
       ctx.fillStyle = meter.clipping ? "#F43F5E" : "#F8FAFC";
-      ctx.fillRect(px, 1, 2, h - 2);
+      ctx.fillRect(px, 0, 2, h);
     }
 
     if (meter.clipping) {
@@ -728,7 +816,7 @@ class VolPitchPopupApp {
   }
 
   private async pushSettingsNow(): Promise<void> {
-    if (!this.supported || this.tabId < 0) return;
+    if (!this.supported || this.hostPermissionMissing || this.tabId < 0) return;
     const res = await sendRuntimeMessage<{
       settings: AudioSettings;
       status: MediaStatusSnapshot;
@@ -745,7 +833,7 @@ class VolPitchPopupApp {
   }
 
   private async dispatchAbAction(action: AbLoopAction): Promise<void> {
-    if (!this.supported || this.tabId < 0) return;
+    if (!this.supported || this.hostPermissionMissing || this.tabId < 0) return;
     const res = await sendRuntimeMessage<MediaStatusSnapshot>({
       type: "VOLPITCH_BG_AB_ACTION",
       tabId: this.tabId,
@@ -758,7 +846,7 @@ class VolPitchPopupApp {
   }
 
   private async handleResetAll(): Promise<void> {
-    if (!this.supported || this.tabId < 0) return;
+    if (!this.supported || this.hostPermissionMissing || this.tabId < 0) return;
     const res = await sendRuntimeMessage<{
       settings: AudioSettings;
       status: MediaStatusSnapshot;
@@ -784,6 +872,7 @@ class VolPitchPopupApp {
       this.tabId = res.data.tabId;
       this.hostname = res.data.hostname;
       this.supported = res.data.supported;
+      this.hostPermissionMissing = Boolean(res.data.hostPermissionMissing);
       this.rememberSite = res.data.rememberSite;
       this.settings = res.data.settings;
       this.status = res.data.status;
@@ -796,7 +885,7 @@ class VolPitchPopupApp {
 
   private startPolling(): void {
     this.pollTimer = window.setInterval(async () => {
-      if (!this.supported || this.tabId < 0) return;
+      if (!this.supported || this.hostPermissionMissing || this.tabId < 0) return;
       const res = await sendRuntimeMessage<MediaStatusSnapshot>({
         type: "VOLPITCH_BG_POLL_STATUS",
         tabId: this.tabId,
@@ -804,7 +893,8 @@ class VolPitchPopupApp {
       if (res.ok && res.data) {
         const mediaChanged =
           res.data.mediaCount !== this.status.mediaCount ||
-          res.data.corsDegraded !== this.status.corsDegraded;
+          res.data.corsDegraded !== this.status.corsDegraded ||
+          res.data.isLiveStream !== this.status.isLiveStream;
         this.status = res.data;
         if (mediaChanged) {
           this.renderControls();

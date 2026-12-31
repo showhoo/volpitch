@@ -6,25 +6,32 @@
  *
  * Capabilities:
  * - Discovers all <video>/<audio> across light DOM, open Shadow DOM, and MutationObserver additions.
- * - Tracks attached media elements in a WeakMap (never double-calls createMediaElementSource).
+ * - Tracks attached media elements in a WeakMap (never double-calls createMediaElementSource)
+ *   and disconnects removed/detached DOM elements to prevent memory leaks on long SPA sessions.
  * - CORS Safety Guard: never silences unverified cross-origin direct media URLs; degrades cleanly
  *   to native volume/speed + A-B loop and reports honest status back to popup.
- * - Master Web Audio DSP Chain:
- *   MediaElementSource -> 4-Phase Hann PitchShifter (or 0ms bypass) -> 3-Band Biquad EQ ->
- *   Mono Downmix Toggle -> 0–600% Volume Gain -> Soft Limiter DynamicsCompressor -> Analyser -> Destination.
+ * - Zero direct AudioParam.value mutations: all runtime updates use click-free `smoothAudioParam`.
+ * - Multi-media primary selector prefers playing unmuted media over muted autoplay background videos.
  * - Playback speed (0.25x–4.00x) with preservesPitch=true and player reset resistance.
- * - A-B Loop Practice Engine with 50ms precision wrap-around.
+ * - A-B Loop Practice Engine with 50ms precision wrap-around and live-stream (`Infinity`) guard.
  */
 
 import {
+  AUDIO_PARAM_SMOOTH_TAU_SEC,
   classifyMediaCorsSafety,
   computeMeterLevels,
   createEmptyAbLoop,
+  initAudioParam,
+  isLiveMediaDuration,
   reduceAbLoop,
+  sanitizeAbLoopAction,
+  selectPrimaryMediaIndex,
+  smoothAudioParam,
   volumePercentToGain,
 } from "../audio/dsp-math.js";
 import { FourPhasePitchShifter } from "../audio/pitch-shifter.js";
 import { cloneDefaultSettings, sanitizeAudioSettings } from "../shared/presets.js";
+import { isTrustedRuntimeSender } from "../shared/storage.js";
 import type {
   AbLoopAction,
   AbLoopState,
@@ -46,7 +53,6 @@ interface MediaElementCompat extends HTMLMediaElement {
   webkitPreservesPitch?: boolean;
 }
 
-const PARAM_TAU_SEC = 0.015;
 const CONTROLLER_GLOBAL_KEY = "__volpitchAudioControllerV1";
 
 class VolPitchTabController {
@@ -69,85 +75,96 @@ class VolPitchTabController {
   private readonly attachedMap = new WeakMap<HTMLMediaElement, AttachedMediaRecord>();
   private readonly observedSet = new WeakSet<HTMLMediaElement>();
   private readonly corsDegradedSet = new WeakSet<HTMLMediaElement>();
-  private readonly rateRetryCounts = new WeakMap<HTMLMediaElement, { count: number; windowStart: number }>();
+  private readonly rateRetryCounts = new WeakMap<
+    HTMLMediaElement,
+    { count: number; windowStart: number }
+  >();
   private readonly trackedElements = new Set<HTMLMediaElement>();
 
   private settings: AudioSettings = cloneDefaultSettings();
   private abLoop: AbLoopState = createEmptyAbLoop();
   private abTimer: number | null = null;
   private observer: MutationObserver | null = null;
+  private scanScheduled = false;
   private applyingRateGuard = false;
   private disposed = false;
+
+  private readonly onUserGestureResume = () => {
+    this.resumeContextIfNeeded();
+  };
 
   constructor() {
     this.scanAndBindAllMedia();
     this.startMutationObserver();
+    this.installGestureResumeListeners();
     this.installMessageListener();
   }
 
   private ensureAudioGraph(): AudioContext | null {
     if (this.ctx) return this.ctx;
     const AudioCtxCtor =
-      globalThis.AudioContext ??
-      (globalThis as Record<string, any>).webkitAudioContext;
+      globalThis.AudioContext ?? (globalThis as Record<string, any>).webkitAudioContext;
     if (typeof AudioCtxCtor !== "function") return null;
 
     const ctx: AudioContext = new AudioCtxCtor();
+    const now = ctx.currentTime;
+
     const masterInput = ctx.createGain();
-    masterInput.gain.value = 1;
+    initAudioParam(masterInput.gain, 1, now);
 
     const pitchShifter = new FourPhasePitchShifter(ctx);
 
     const eqBass = ctx.createBiquadFilter();
     eqBass.type = "lowshelf";
-    eqBass.frequency.value = 120;
-    eqBass.gain.value = 0;
+    initAudioParam(eqBass.frequency, 120, now);
+    initAudioParam(eqBass.gain, 0, now);
 
     const eqMid = ctx.createBiquadFilter();
     eqMid.type = "peaking";
-    eqMid.frequency.value = 1000;
-    eqMid.Q.value = 1.0;
-    eqMid.gain.value = 0;
+    initAudioParam(eqMid.frequency, 1000, now);
+    initAudioParam(eqMid.Q, 1.0, now);
+    initAudioParam(eqMid.gain, 0, now);
 
     const eqTreble = ctx.createBiquadFilter();
     eqTreble.type = "highshelf";
-    eqTreble.frequency.value = 6000;
-    eqTreble.gain.value = 0;
+    initAudioParam(eqTreble.frequency, 6000, now);
+    initAudioParam(eqTreble.gain, 0, now);
 
     // Click-free Stereo vs Mono (0.5 * (L + R)) parallel crossfade
     const stereoGate = ctx.createGain();
-    stereoGate.gain.value = 1;
+    initAudioParam(stereoGate.gain, 1, now);
 
     const monoSum = ctx.createGain();
+    initAudioParam(monoSum.gain, 1, now);
     monoSum.channelCount = 1;
     monoSum.channelCountMode = "explicit";
     monoSum.channelInterpretation = "speakers";
 
     const monoGate = ctx.createGain();
-    monoGate.gain.value = 0;
+    initAudioParam(monoGate.gain, 0, now);
 
     const volumeGain = ctx.createGain();
-    volumeGain.gain.value = 1;
+    initAudioParam(volumeGain.gain, 1, now);
 
     // Soft Limiter preventing harsh digital clipping at up to 600% volume boost
     const limiter = ctx.createDynamicsCompressor();
-    limiter.threshold.value = -1;
-    limiter.knee.value = 6;
-    limiter.ratio.value = 12;
-    limiter.attack.value = 0.003;
-    limiter.release.value = 0.05;
+    initAudioParam(limiter.threshold, -1, now);
+    initAudioParam(limiter.knee, 6, now);
+    initAudioParam(limiter.ratio, 12, now);
+    initAudioParam(limiter.attack, 0.003, now);
+    initAudioParam(limiter.release, 0.05, now);
 
     const limiterWet = ctx.createGain();
-    limiterWet.gain.value = 1;
+    initAudioParam(limiterWet.gain, 1, now);
 
     const limiterDry = ctx.createGain();
-    limiterDry.gain.value = 0;
+    initAudioParam(limiterDry.gain, 0, now);
 
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.72;
 
-    // Connect chain
+    // Connect master DSP chain
     masterInput.connect(pitchShifter.input);
     pitchShifter.output.connect(eqBass);
     eqBass.connect(eqMid);
@@ -191,12 +208,21 @@ class VolPitchTabController {
   private resumeContextIfNeeded(): void {
     if (this.ctx && this.ctx.state === "suspended") {
       this.ctx.resume().catch(() => {
-        // Browser may require a user gesture; retried automatically on next play/control event
+        // Browser may require a direct user gesture; retried automatically on next play/control event
       });
     }
   }
 
-  private collectMediaElements(root: Document | ShadowRoot | Element, out: Set<HTMLMediaElement>): void {
+  private installGestureResumeListeners(): void {
+    if (typeof document === "undefined") return;
+    document.addEventListener("pointerdown", this.onUserGestureResume, { passive: true });
+    document.addEventListener("keydown", this.onUserGestureResume, { passive: true });
+  }
+
+  private collectMediaElements(
+    root: Document | ShadowRoot | Element,
+    out: Set<HTMLMediaElement>,
+  ): void {
     if (root instanceof HTMLMediaElement) {
       out.add(root);
     }
@@ -217,15 +243,28 @@ class VolPitchTabController {
     }
   }
 
-  private scanAndBindAllMedia(): void {
-    if (this.disposed) return;
-
-    // Prune disconnected elements from tracked set
+  private pruneDisconnectedMedia(): void {
     for (const el of Array.from(this.trackedElements)) {
       if (!el.isConnected) {
+        const attached = this.attachedMap.get(el);
+        if (attached) {
+          try {
+            attached.source.disconnect();
+          } catch {
+            // ignore disconnect failure on already-unmounted node
+          }
+          this.attachedMap.delete(el);
+        }
+        this.corsDegradedSet.delete(el);
         this.trackedElements.delete(el);
       }
     }
+  }
+
+  private scanAndBindAllMedia(): void {
+    if (this.disposed) return;
+
+    this.pruneDisconnectedMedia();
 
     const found = new Set<HTMLMediaElement>();
     if (typeof document !== "undefined") {
@@ -238,6 +277,15 @@ class VolPitchTabController {
       this.tryAttachElement(el);
       this.applyPlaybackSpeedToElement(el);
     }
+  }
+
+  private scheduleScan(): void {
+    if (this.scanScheduled || this.disposed) return;
+    this.scanScheduled = true;
+    queueMicrotask(() => {
+      this.scanScheduled = false;
+      this.scanAndBindAllMedia();
+    });
   }
 
   private bindElementLifecycle(el: HTMLMediaElement): void {
@@ -366,38 +414,55 @@ class VolPitchTabController {
 
     this.pitchShifter?.setPitch(this.settings.semitones, this.settings.cents);
 
-    if (this.eqBass) this.eqBass.gain.setTargetAtTime(this.settings.eq.bass, now, PARAM_TAU_SEC);
-    if (this.eqMid) this.eqMid.gain.setTargetAtTime(this.settings.eq.mid, now, PARAM_TAU_SEC);
-    if (this.eqTreble) this.eqTreble.gain.setTargetAtTime(this.settings.eq.treble, now, PARAM_TAU_SEC);
+    if (this.eqBass) {
+      smoothAudioParam(this.eqBass.gain, this.settings.eq.bass, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
+    }
+    if (this.eqMid) {
+      smoothAudioParam(this.eqMid.gain, this.settings.eq.mid, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
+    }
+    if (this.eqTreble) {
+      smoothAudioParam(
+        this.eqTreble.gain,
+        this.settings.eq.treble,
+        now,
+        AUDIO_PARAM_SMOOTH_TAU_SEC,
+      );
+    }
 
     if (this.stereoGate && this.monoGate) {
-      this.stereoGate.gain.setTargetAtTime(this.settings.mono ? 0 : 1, now, PARAM_TAU_SEC);
-      this.monoGate.gain.setTargetAtTime(this.settings.mono ? 1 : 0, now, PARAM_TAU_SEC);
+      smoothAudioParam(this.stereoGate.gain, this.settings.mono ? 0 : 1, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
+      smoothAudioParam(this.monoGate.gain, this.settings.mono ? 1 : 0, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
     }
 
     if (this.volumeGain) {
       const targetGain = volumePercentToGain(this.settings.volume, this.settings.muted);
-      this.volumeGain.gain.setTargetAtTime(targetGain, now, PARAM_TAU_SEC);
+      smoothAudioParam(this.volumeGain.gain, targetGain, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
     }
 
     if (this.limiterWet && this.limiterDry) {
-      this.limiterWet.gain.setTargetAtTime(this.settings.limiter ? 1 : 0, now, PARAM_TAU_SEC);
-      this.limiterDry.gain.setTargetAtTime(this.settings.limiter ? 0 : 1, now, PARAM_TAU_SEC);
+      smoothAudioParam(
+        this.limiterWet.gain,
+        this.settings.limiter ? 1 : 0,
+        now,
+        AUDIO_PARAM_SMOOTH_TAU_SEC,
+      );
+      smoothAudioParam(
+        this.limiterDry.gain,
+        this.settings.limiter ? 0 : 1,
+        now,
+        AUDIO_PARAM_SMOOTH_TAU_SEC,
+      );
     }
   }
 
   private startMutationObserver(): void {
     if (typeof MutationObserver === "undefined" || !document.documentElement) return;
     this.observer = new MutationObserver((mutations) => {
-      let needsScan = false;
       for (const m of mutations) {
-        if (m.addedNodes.length > 0) {
-          needsScan = true;
+        if (m.addedNodes.length > 0 || m.removedNodes.length > 0) {
+          this.scheduleScan();
           break;
         }
-      }
-      if (needsScan) {
-        this.scanAndBindAllMedia();
       }
     });
     this.observer.observe(document.documentElement, {
@@ -410,21 +475,25 @@ class VolPitchTabController {
     const candidates = Array.from(this.trackedElements).filter((el) => el.isConnected);
     if (candidates.length === 0) return null;
 
-    // 1. Prefer actively playing media
-    const playing = candidates.find((el) => !el.paused && !el.ended && el.readyState >= 2);
-    if (playing) return playing;
-
-    // 2. Prefer media with largest finite duration
-    let best: HTMLMediaElement = candidates[0]!;
-    let bestScore = Number.isFinite(best.duration) ? best.duration : -1;
-    for (const el of candidates.slice(1)) {
-      const dur = Number.isFinite(el.duration) ? el.duration : -1;
-      if (dur > bestScore) {
-        best = el;
-        bestScore = dur;
+    const infos = candidates.map((el) => {
+      let areaPx = 0;
+      if (el instanceof HTMLVideoElement) {
+        const rect = el.getBoundingClientRect();
+        areaPx = Math.max(0, rect.width) * Math.max(0, rect.height);
       }
-    }
-    return best;
+      return {
+        paused: el.paused,
+        ended: el.ended,
+        muted: el.muted,
+        volume: el.volume,
+        readyState: el.readyState,
+        duration: el.duration,
+        areaPx,
+      };
+    });
+
+    const idx = selectPrimaryMediaIndex(infos);
+    return idx >= 0 ? (candidates[idx] ?? null) : null;
   }
 
   private updateAbTimer(): void {
@@ -443,6 +512,12 @@ class VolPitchTabController {
     const primary = this.getPrimaryMediaElement();
     if (!primary) return;
 
+    if (isLiveMediaDuration(primary.duration)) {
+      this.abLoop = createEmptyAbLoop();
+      this.updateAbTimer();
+      return;
+    }
+
     const next = reduceAbLoop(
       this.abLoop,
       { kind: "tick", ended: primary.ended },
@@ -457,20 +532,29 @@ class VolPitchTabController {
           primary.play().catch(() => {});
         }
       } catch {
-        // ignore seek errors on live streams
+        // ignore seek errors on non-seekable streams
       }
     }
   }
 
   applySettings(rawSettings: AudioSettings): MediaStatusSnapshot {
+    const prevSpeed = this.settings.speed;
     this.settings = sanitizeAudioSettings(rawSettings);
+    if (Math.abs(this.settings.speed - prevSpeed) >= 0.005) {
+      for (const el of this.trackedElements) {
+        this.rateRetryCounts.delete(el);
+      }
+    }
     this.scanAndBindAllMedia();
     this.syncGraphToSettings();
     this.resumeContextIfNeeded();
     return this.getStatus();
   }
 
-  handleAbAction(action: AbLoopAction): MediaStatusSnapshot {
+  handleAbAction(rawAction: AbLoopAction): MediaStatusSnapshot {
+    const action = sanitizeAbLoopAction(rawAction);
+    if (!action) return this.getStatus();
+
     this.scanAndBindAllMedia();
     const primary = this.getPrimaryMediaElement();
     const cur = primary?.currentTime ?? 0;
@@ -479,7 +563,7 @@ class VolPitchTabController {
     const res = reduceAbLoop(this.abLoop, action, cur, dur);
     this.abLoop = res.state;
 
-    if (primary && res.seekTo !== null) {
+    if (primary && res.seekTo !== null && !isLiveMediaDuration(primary.duration)) {
       try {
         primary.currentTime = res.seekTo;
       } catch {
@@ -488,6 +572,7 @@ class VolPitchTabController {
     }
 
     this.updateAbTimer();
+    this.resumeContextIfNeeded();
     return this.getStatus();
   }
 
@@ -511,6 +596,12 @@ class VolPitchTabController {
     }
 
     const primary = this.getPrimaryMediaElement();
+    const isLiveStream = Boolean(primary && isLiveMediaDuration(primary.duration));
+    if (isLiveStream && this.abLoop.enabled) {
+      this.abLoop = createEmptyAbLoop();
+      this.updateAbTimer();
+    }
+
     let meter = { rms: 0, peak: 0, db: -60, clipping: false, active: false };
     if (this.analyser && this.analyserBuf && this.ctx?.state === "running") {
       this.analyser.getFloatTimeDomainData(this.analyserBuf);
@@ -523,6 +614,7 @@ class VolPitchTabController {
       corsDegradedCount,
       corsDegraded: corsDegradedCount > 0 && attachedCount === 0,
       playing: Boolean(primary && !primary.paused && !primary.ended),
+      isLiveStream,
       currentTime: primary && Number.isFinite(primary.currentTime) ? primary.currentTime : 0,
       duration: primary && Number.isFinite(primary.duration) ? primary.duration : 0,
       audioContextState: this.ctx?.state ?? "uninitialized",
@@ -542,6 +634,10 @@ class VolPitchTabController {
     }
     this.observer?.disconnect();
     this.observer = null;
+    if (typeof document !== "undefined") {
+      document.removeEventListener("pointerdown", this.onUserGestureResume);
+      document.removeEventListener("keydown", this.onUserGestureResume);
+    }
   }
 
   private installMessageListener(): void {
@@ -552,9 +648,12 @@ class VolPitchTabController {
     runtime.onMessage.addListener(
       (
         message: RuntimeMessage,
-        _sender: unknown,
+        sender: { id?: string; url?: string } | undefined,
         sendResponse: (res: RuntimeResponse) => void,
       ) => {
+        if (!isTrustedRuntimeSender(sender, runtime.id, false)) {
+          return false;
+        }
         if (!message || typeof message !== "object" || typeof message.type !== "string") {
           return false;
         }
@@ -573,6 +672,7 @@ class VolPitchTabController {
               return false;
 
             case "VOLPITCH_GET_STATUS":
+              this.resumeContextIfNeeded();
               sendResponse({ ok: true, data: this.getStatus() });
               return false;
 

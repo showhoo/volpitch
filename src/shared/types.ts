@@ -79,6 +79,7 @@ export interface MediaStatusSnapshot {
   corsDegradedCount: number;
   corsDegraded: boolean;
   playing: boolean;
+  isLiveStream: boolean;
   currentTime: number;
   duration: number;
   audioContextState: string;
@@ -117,6 +118,7 @@ export interface TabFullStatePayload {
   title: string;
   hostname: string | null;
   supported: boolean;
+  hostPermissionMissing: boolean;
   rememberSite: boolean;
   settings: AudioSettings;
   status: MediaStatusSnapshot;
@@ -138,7 +140,13 @@ export type RuntimeMessage =
   | { type: "VOLPITCH_BG_LIST_TABS" }
   | { type: "VOLPITCH_BG_FOCUS_TAB"; tabId: number }
   | { type: "VOLPITCH_BG_TOGGLE_TAB_MUTE"; tabId: number }
-  | { type: "VOLPITCH_BG_SET_SITE_REMEMBER"; tabId: number; hostname: string; remember: boolean; settings: AudioSettings };
+  | {
+      type: "VOLPITCH_BG_SET_SITE_REMEMBER";
+      tabId: number;
+      hostname: string;
+      remember: boolean;
+      settings: AudioSettings;
+    };
 
 export interface RuntimeResponse<T = unknown> {
   ok: boolean;

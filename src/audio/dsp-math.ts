@@ -1,8 +1,10 @@
 /**
- * VolPitch Pure Audio DSP Mathematics, CORS Classifier & A-B Loop State Machine (`src/audio/dsp-math.ts`).
+ * VolPitch Pure Audio DSP Mathematics, CORS Classifier, Primary Media Selector & A-B Loop State Machine
+ * (`src/audio/dsp-math.ts`).
  *
  * 100% pure TypeScript with zero browser DOM/WebAudio globals so every mathematical invariant
- * (including 4-phase Hann exact unity-gain summation) is unit-tested directly under Node.js.
+ * (4-phase Hann unity gain, sign-flip delay bounds, click-free AudioParam smoothing,
+ * live-stream guards, and multi-media priority) is unit-tested directly under Node.js.
  */
 
 import type { AbLoopAction, AbLoopState, CorsSafetyKind, MeterSnapshot } from "../shared/types.js";
@@ -17,9 +19,56 @@ export const PITCH_MAX_DELAY_SEC = 0.25;
 export const PITCH_BUFFER_LENGTH = 4096;
 /** Four equidistant Hann-windowed overlap-add phases (0, 0.25, 0.5, 0.75). */
 export const PITCH_PHASE_COUNT = 4;
+/** Default de-zippering time constant (12 ms) for click-free runtime AudioParam updates. */
+export const AUDIO_PARAM_SMOOTH_TAU_SEC = 0.012;
 
 /** Minimum allowed gap between A and B markers in seconds. */
 export const AB_MIN_GAP_SEC = 0.25;
+
+export interface AudioParamLike {
+  readonly value: number;
+  setValueAtTime(value: number, startTime: number): unknown;
+  setTargetAtTime(target: number, startTime: number, timeConstant: number): unknown;
+  cancelScheduledValues(cancelTime: number): unknown;
+  cancelAndHoldAtTime?: (cancelTime: number) => unknown;
+}
+
+/**
+ * Click-free AudioParam initializer (avoids direct `.value = ...` assignment).
+ */
+export function initAudioParam(param: AudioParamLike, value: number, now = 0): void {
+  const safeVal = Number.isFinite(value) ? value : 0;
+  const safeNow = Number.isFinite(now) && now >= 0 ? now : 0;
+  param.setValueAtTime(safeVal, safeNow);
+}
+
+/**
+ * Click-free runtime AudioParam update using cancelAndHoldAtTime (when available) + setTargetAtTime.
+ * Eliminates zipper noise, pops, and abrupt discontinuities when dragging sliders or flipping toggles.
+ */
+export function smoothAudioParam(
+  param: AudioParamLike,
+  targetValue: number,
+  now: number,
+  tauSec = AUDIO_PARAM_SMOOTH_TAU_SEC,
+): void {
+  const safeTarget = Number.isFinite(targetValue) ? targetValue : 0;
+  const safeNow = Number.isFinite(now) && now >= 0 ? now : 0;
+  const safeTau = Number.isFinite(tauSec) && tauSec > 0 ? tauSec : AUDIO_PARAM_SMOOTH_TAU_SEC;
+
+  if (typeof param.cancelAndHoldAtTime === "function") {
+    try {
+      param.cancelAndHoldAtTime(safeNow);
+    } catch {
+      param.cancelScheduledValues(safeNow);
+      param.setValueAtTime(param.value, safeNow);
+    }
+  } else {
+    param.cancelScheduledValues(safeNow);
+    param.setValueAtTime(param.value, safeNow);
+  }
+  param.setTargetAtTime(safeTarget, safeNow, safeTau);
+}
 
 export function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -128,7 +177,10 @@ export function computePitchModulation(
   baseDelaySec = PITCH_BASE_DELAY_SEC,
 ): PitchModulationParams {
   const safeRate = Number.isFinite(sampleRate) && sampleRate >= 8000 ? sampleRate : 48_000;
-  const safeLen = Number.isFinite(bufferLength) && bufferLength >= 64 ? Math.round(bufferLength) : PITCH_BUFFER_LENGTH;
+  const safeLen =
+    Number.isFinite(bufferLength) && bufferLength >= 64
+      ? Math.round(bufferLength)
+      : PITCH_BUFFER_LENGTH;
   const safeWindow = clamp(windowSec, 0.02, 0.2);
   const safeBase = clamp(baseDelaySec, 0.001, 0.02);
 
@@ -176,6 +228,36 @@ export function computePitchModulation(
     rampScaleSec: safeWindow,
     delaySlopePerSec,
   };
+}
+
+/**
+ * Evaluates min/max instantaneous total DelayNode time across a synchronized exponential
+ * transition between any two pitch settings (e.g. +12st <-> -12st sign flip).
+ */
+export function evaluatePitchTransitionDelayBounds(
+  fromSemitones: number,
+  fromCents: number,
+  toSemitones: number,
+  toCents: number,
+  steps = 40,
+): { minDelaySec: number; maxDelaySec: number } {
+  const from = computePitchModulation(fromSemitones, fromCents);
+  const to = computePitchModulation(toSemitones, toCents);
+  let minDelaySec = Number.POSITIVE_INFINITY;
+  let maxDelaySec = Number.NEGATIVE_INFINITY;
+
+  for (let s = 0; s <= steps; s++) {
+    const alpha = s / steps;
+    const base = (1 - alpha) * from.baseDelaySec + alpha * to.baseDelaySec;
+    const scale = (1 - alpha) * from.rampScaleSec + alpha * to.rampScaleSec;
+    // Linear in ramp in [0, 1], so extrema occur at endpoints 0 and 1
+    for (const rampVal of [0, 0.5, 1]) {
+      const delay = base + scale * rampVal;
+      if (delay < minDelaySec) minDelaySec = delay;
+      if (delay > maxDelaySec) maxDelaySec = delay;
+    }
+  }
+  return { minDelaySec, maxDelaySec };
 }
 
 export interface PitchModulationChannels {
@@ -296,8 +378,74 @@ export function classifyMediaCorsSafety(input: CorsSafetyInput): CorsSafetyDecis
 }
 
 // ============================================================================
-// A-B Loop Practice State Machine
+// Multi-Media Primary Element Selector (Avoids Muted Background Ad/Feed Videos!)
 // ============================================================================
+
+export interface MediaCandidateInfo {
+  paused: boolean;
+  ended: boolean;
+  muted: boolean;
+  volume: number;
+  readyState: number;
+  duration: number;
+  areaPx?: number;
+}
+
+/**
+ * Selects the index of the primary user-facing media element on pages with multiple
+ * `<video>`/`<audio>` tags (e.g., YouTube Shorts, X/Twitter feed, news sites with muted autoplay banners).
+ *
+ * Priority:
+ *  1. Actively playing, UNMUTED (`!muted && volume > 0`) media (largest duration/area wins ties)
+ *  2. Actively playing media (even if muted)
+ *  3. Unmuted media with loaded finite duration > 0
+ *  4. Longest finite duration / first element fallback
+ */
+export function selectPrimaryMediaIndex(candidates: MediaCandidateInfo[]): number {
+  if (candidates.length === 0) return -1;
+
+  let bestIndex = 0;
+  let bestScore = Number.NEGATIVE_INFINITY;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i]!;
+    const isPlaying = !c.paused && !c.ended && c.readyState >= 2;
+    const isAudible = !c.muted && c.volume > 0;
+    const hasFiniteDur = Number.isFinite(c.duration) && c.duration > 0;
+    const isLive = c.duration === Number.POSITIVE_INFINITY;
+
+    let score = 0;
+    if (isPlaying && isAudible) score += 1_000_000;
+    else if (isPlaying) score += 100_000;
+    else if (isAudible && (hasFiniteDur || isLive)) score += 10_000;
+    else if (hasFiniteDur || isLive) score += 1_000;
+
+    if (hasFiniteDur) {
+      score += Math.min(c.duration, 36_000) * 0.1;
+    } else if (isLive) {
+      score += 500;
+    }
+
+    if (typeof c.areaPx === "number" && Number.isFinite(c.areaPx) && c.areaPx > 0) {
+      score += Math.min(c.areaPx, 2_000_000) * 0.0001;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestIndex = i;
+    }
+  }
+
+  return bestIndex;
+}
+
+// ============================================================================
+// Live Stream Detection & A-B Loop Practice State Machine
+// ============================================================================
+
+export function isLiveMediaDuration(duration: number): boolean {
+  return duration === Number.POSITIVE_INFINITY;
+}
 
 export function createEmptyAbLoop(): AbLoopState {
   return {
@@ -308,9 +456,13 @@ export function createEmptyAbLoop(): AbLoopState {
   };
 }
 
-function safeDuration(duration: number, currentTime: number): number {
+function safeFiniteDuration(duration: number, currentTime: number): number | null {
+  if (duration === Number.POSITIVE_INFINITY) return null;
   if (Number.isFinite(duration) && duration > 0) return duration;
-  return Math.max(3600, Number.isFinite(currentTime) ? currentTime + 60 : 3600);
+  if (Number.isFinite(currentTime) && currentTime >= 0) {
+    return Math.max(3600, currentTime + 60);
+  }
+  return null;
 }
 
 function roundTime(t: number): number {
@@ -328,13 +480,22 @@ export function reduceAbLoop(
   currentTimeRaw: number,
   durationRaw: number,
 ): AbLoopTransition {
+  if (action.kind === "clear") {
+    return { state: createEmptyAbLoop(), seekTo: null };
+  }
+
+  // Guard against Live Streams (Twitch, YouTube Live: duration === Infinity)
+  if (isLiveMediaDuration(durationRaw)) {
+    return { state: createEmptyAbLoop(), seekTo: null };
+  }
+
   const cur = Number.isFinite(currentTimeRaw) && currentTimeRaw >= 0 ? currentTimeRaw : 0;
-  const maxDur = safeDuration(durationRaw, cur);
+  const maxDur = safeFiniteDuration(durationRaw, cur);
+  if (maxDur === null) {
+    return { state: createEmptyAbLoop(), seekTo: null };
+  }
 
   switch (action.kind) {
-    case "clear":
-      return { state: createEmptyAbLoop(), seekTo: null };
-
     case "set-a": {
       const aTime = roundTime(clamp(cur, 0, Math.max(0, maxDur - AB_MIN_GAP_SEC)));
       if (prev.bTime !== null && prev.bTime <= aTime + AB_MIN_GAP_SEC) {
@@ -381,8 +542,9 @@ export function reduceAbLoop(
 
     case "nudge-a": {
       if (prev.aTime === null) return { state: prev, seekTo: null };
+      const delta = clamp(action.deltaSec, -10, 10);
       const upper = prev.bTime !== null ? Math.max(0, prev.bTime - AB_MIN_GAP_SEC) : maxDur;
-      const nextA = roundTime(clamp(prev.aTime + action.deltaSec, 0, upper));
+      const nextA = roundTime(clamp(prev.aTime + delta, 0, upper));
       return {
         state: { ...prev, aTime: nextA },
         seekTo: prev.enabled && cur < nextA ? nextA : null,
@@ -391,8 +553,9 @@ export function reduceAbLoop(
 
     case "nudge-b": {
       if (prev.bTime === null) return { state: prev, seekTo: null };
+      const delta = clamp(action.deltaSec, -10, 10);
       const lower = prev.aTime !== null ? prev.aTime + AB_MIN_GAP_SEC : AB_MIN_GAP_SEC;
-      const nextB = roundTime(clamp(prev.bTime + action.deltaSec, lower, maxDur));
+      const nextB = roundTime(clamp(prev.bTime + delta, lower, maxDur));
       return {
         state: { ...prev, bTime: nextB },
         seekTo: prev.enabled && cur >= nextB && prev.aTime !== null ? prev.aTime : null,
@@ -416,6 +579,26 @@ export function reduceAbLoop(
       }
       return { state: prev, seekTo: null };
     }
+  }
+}
+
+export function sanitizeAbLoopAction(raw: unknown): AbLoopAction | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  switch (obj.kind) {
+    case "set-a":
+    case "set-b":
+    case "toggle":
+    case "jump-a":
+    case "clear":
+      return { kind: obj.kind };
+    case "nudge-a":
+    case "nudge-b": {
+      const delta = typeof obj.deltaSec === "number" ? clamp(obj.deltaSec, -10, 10) : 0;
+      return { kind: obj.kind, deltaSec: delta };
+    }
+    default:
+      return null;
   }
 }
 

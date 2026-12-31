@@ -6,13 +6,14 @@
  * 1x ChannelSplitterNode(8), 4x DelayNode, 4x ramp-scale GainNode, 4x Hann-window GainNode).
  * Zero AudioWorklet, zero blob: Workers, 100% immune to strict page CSPs (YouTube/Spotify/Bilibili).
  *
- * Mathematical guarantee:
- *  - Sum of the 4 normalized Hann windows === 1.000 identically at every sample (zero amplitude ripple).
- *  - Delay jump discontinuity occurs strictly at Hann window zero (value = 0, derivative = 0 -> zero clicks).
- *  - When semitones === 0 && cents === 0, signal routes via 0ms bit-transparent dry bypass.
+ * Zero direct AudioParam.value mutations:
+ *  - Initialization uses `initAudioParam(param, val, now)` (`setValueAtTime`).
+ *  - All runtime updates use `smoothAudioParam(param, val, now, 0.012)` (`cancelAndHoldAtTime` + `setTargetAtTime`),
+ *    eliminating clicks, pops, zipper noise, and out-of-range transients across +st <-> -st sign flips.
  */
 
 import {
+  AUDIO_PARAM_SMOOTH_TAU_SEC,
   PITCH_BASE_DELAY_SEC,
   PITCH_BUFFER_LENGTH,
   PITCH_MAX_DELAY_SEC,
@@ -20,9 +21,9 @@ import {
   PITCH_WINDOW_SEC,
   computePitchModulation,
   generatePitchModulationChannels,
+  initAudioParam,
+  smoothAudioParam,
 } from "./dsp-math.js";
-
-const RAMP_TAU_SEC = 0.012;
 
 export class FourPhasePitchShifter {
   readonly input: GainNode;
@@ -46,20 +47,23 @@ export class FourPhasePitchShifter {
 
   constructor(ctx: AudioContext) {
     this.ctx = ctx;
+    const now = ctx.currentTime;
 
     this.input = ctx.createGain();
     this.output = ctx.createGain();
+    initAudioParam(this.input.gain, 1, now);
+    initAudioParam(this.output.gain, 1, now);
 
     // 0ms bit-transparent dry bypass path (active by default when 0st / 0c)
     this.bypassGain = ctx.createGain();
-    this.bypassGain.gain.value = 1;
+    initAudioParam(this.bypassGain.gain, 1, now);
 
     // Wet pitch-shifted path (muted & lazy-initialized until pitch != 0)
     this.wetInputGain = ctx.createGain();
-    this.wetInputGain.gain.value = 0;
+    initAudioParam(this.wetInputGain.gain, 0, now);
 
     this.wetOutputGain = ctx.createGain();
-    this.wetOutputGain.gain.value = 0;
+    initAudioParam(this.wetOutputGain.gain, 0, now);
 
     this.input.connect(this.bypassGain);
     this.bypassGain.connect(this.output);
@@ -82,6 +86,7 @@ export class FourPhasePitchShifter {
   private ensureWetGraphInitialized(): void {
     if (this.modulator || this.disposed) return;
 
+    const now = this.ctx.currentTime;
     const { ramps, windows } = generatePitchModulationChannels(PITCH_BUFFER_LENGTH);
     const modBuffer = this.ctx.createBuffer(
       PITCH_PHASE_COUNT * 2,
@@ -99,7 +104,7 @@ export class FourPhasePitchShifter {
     const modulator = this.ctx.createBufferSource();
     modulator.buffer = modBuffer;
     modulator.loop = true;
-    modulator.playbackRate.value = 0;
+    initAudioParam(modulator.playbackRate, 0, now);
 
     // Explicit 8-channel discrete splitter prevents Web Audio stereo downmixing
     const splitter = this.ctx.createChannelSplitter(PITCH_PHASE_COUNT * 2);
@@ -114,14 +119,14 @@ export class FourPhasePitchShifter {
 
     for (let k = 0; k < PITCH_PHASE_COUNT; k++) {
       const delay = this.ctx.createDelay(PITCH_MAX_DELAY_SEC);
-      delay.delayTime.value = PITCH_BASE_DELAY_SEC;
+      initAudioParam(delay.delayTime, PITCH_BASE_DELAY_SEC, now);
 
       const rampScale = this.ctx.createGain();
-      rampScale.gain.value = 0;
+      initAudioParam(rampScale.gain, 0, now);
 
       // CRITICAL: intrinsic gain MUST be 0 so the Hann window channel (0..0.5) drives gain directly
       const winGain = this.ctx.createGain();
-      winGain.gain.value = 0;
+      initAudioParam(winGain.gain, 0, now);
 
       // Audio path for branch k (preserves full stereo L/R)
       this.wetInputGain.connect(delay);
@@ -138,7 +143,7 @@ export class FourPhasePitchShifter {
       windowGains.push(winGain);
     }
 
-    modulator.start(this.ctx.currentTime);
+    modulator.start(now);
 
     this.modulator = modulator;
     this.splitter = splitter;
@@ -150,6 +155,8 @@ export class FourPhasePitchShifter {
   /**
    * Updates pitch shift in semitones (-12..+12) and cents (-50..+50).
    * Automatically engages bit-transparent bypass when both equal 0.
+   * Synchronized de-zippering guarantees delayTime stays strictly within [d0, d0 + W]
+   * even across rapid positive <-> negative pitch sign flips.
    */
   setPitch(semitones: number, cents: number): void {
     if (this.disposed) return;
@@ -169,11 +176,11 @@ export class FourPhasePitchShifter {
 
     if (params.bypass) {
       this.active = false;
-      this.bypassGain.gain.setTargetAtTime(1, now, RAMP_TAU_SEC);
-      this.wetInputGain.gain.setTargetAtTime(0, now, RAMP_TAU_SEC);
-      this.wetOutputGain.gain.setTargetAtTime(0, now, RAMP_TAU_SEC);
+      smoothAudioParam(this.bypassGain.gain, 1, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
+      smoothAudioParam(this.wetInputGain.gain, 0, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
+      smoothAudioParam(this.wetOutputGain.gain, 0, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
       if (this.modulator) {
-        this.modulator.playbackRate.setTargetAtTime(0, now, RAMP_TAU_SEC);
+        smoothAudioParam(this.modulator.playbackRate, 0, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
       }
       return;
     }
@@ -182,22 +189,27 @@ export class FourPhasePitchShifter {
     this.active = true;
 
     if (this.modulator) {
-      this.modulator.playbackRate.setTargetAtTime(params.playbackRate, now, RAMP_TAU_SEC);
+      smoothAudioParam(
+        this.modulator.playbackRate,
+        params.playbackRate,
+        now,
+        AUDIO_PARAM_SMOOTH_TAU_SEC,
+      );
     }
     for (let k = 0; k < this.delays.length; k++) {
       const delay = this.delays[k];
       const rampScale = this.rampScales[k];
       if (delay) {
-        delay.delayTime.setTargetAtTime(params.baseDelaySec, now, RAMP_TAU_SEC);
+        smoothAudioParam(delay.delayTime, params.baseDelaySec, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
       }
       if (rampScale) {
-        rampScale.gain.setTargetAtTime(params.rampScaleSec, now, RAMP_TAU_SEC);
+        smoothAudioParam(rampScale.gain, params.rampScaleSec, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
       }
     }
 
-    this.bypassGain.gain.setTargetAtTime(0, now, RAMP_TAU_SEC);
-    this.wetInputGain.gain.setTargetAtTime(1, now, RAMP_TAU_SEC);
-    this.wetOutputGain.gain.setTargetAtTime(1, now, RAMP_TAU_SEC);
+    smoothAudioParam(this.bypassGain.gain, 0, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
+    smoothAudioParam(this.wetInputGain.gain, 1, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
+    smoothAudioParam(this.wetOutputGain.gain, 1, now, AUDIO_PARAM_SMOOTH_TAU_SEC);
   }
 
   dispose(): void {

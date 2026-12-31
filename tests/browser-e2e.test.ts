@@ -599,40 +599,149 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
     assert.equal(attachedState.state.status.corsDegraded, false);
     assert.equal(attachedState.state.status.pitchActive, false, "Pitch bypass should start at 0st");
 
-    // Verify live EN <-> zh-CN switch and 3-state theme cycle work cleanly in popup UI
-    const uiSwitchCheck = await popupCdp.evaluate<{
-      enTitle: string;
-      zhTitle: string;
+    // Verify live EN <-> zh-CN switch, 3-state theme cycle, ZERO Chrome 600px overflow,
+    // ZERO horizontal overflow at 380px & 340px, and ZERO truncated preset labels in both locales!
+    const measurePopupLayout = async (viewportWidth: number, targetLang: "en" | "zh-CN") => {
+      // Use height: 300 in emulation so scrollHeight reports TRUE intrinsic content height (not viewport floor!)
+      await popupCdp!.send("Emulation.setDeviceMetricsOverride", {
+        width: viewportWidth,
+        height: 300,
+        deviceScaleFactor: 1,
+        mobile: viewportWidth <= 350,
+      });
+      return popupCdp!.evaluate<{
+        lang: string;
+        title: string;
+        scrollHeight: number;
+        scrollHeightWithBanner: number;
+        scrollWidth: number;
+        truncatedPresets: string[];
+        presetTexts: string[];
+      }>(
+        `(async () => {
+          const langBtn = document.getElementById("lang-btn");
+          if (document.documentElement.lang !== ${JSON.stringify(targetLang)}) {
+            langBtn?.click();
+            await new Promise((r) => setTimeout(r, 60));
+          }
+          // Ensure drawers are collapsed (default idle popup state) and flush synchronous layout
+          const eqD = document.getElementById("eq-drawer");
+          const abD = document.getElementById("ab-drawer");
+          if (eqD) eqD.open = false;
+          if (abD) abD.open = false;
+          await new Promise((r) => setTimeout(r, 40));
+          void document.body.offsetHeight;
+
+          const presets = Array.from(document.querySelectorAll("#presets-row button"));
+          const truncatedPresets = presets
+            .filter((b) => b.scrollWidth > b.clientWidth + 1)
+            .map((b) => b.textContent + " (" + b.scrollWidth + ">" + b.clientWidth + ")");
+
+          const intrinsicHeight = Math.ceil(document.body.getBoundingClientRect().height);
+
+          // Also measure worst-case idle height WITH the subtle no-media info banner visible
+          const banner = document.getElementById("notice-banner");
+          const bannerText = document.getElementById("notice-text");
+          const prevHidden = banner ? banner.hidden : true;
+          const prevTone = banner?.dataset?.tone || "";
+          const prevText = bannerText?.textContent || "";
+          if (banner && bannerText) {
+            banner.hidden = false;
+            banner.dataset.tone = "info";
+            bannerText.textContent =
+              ${JSON.stringify(targetLang)} === "zh-CN"
+                ? "当前页暂未播放音视频，开始播放后音扬会自动接管。"
+                : "No audio or video playing yet — VolPitch attaches automatically on play.";
+          }
+          void document.body.offsetHeight;
+          const scrollHeightWithBanner = Math.ceil(document.body.getBoundingClientRect().height);
+          if (banner && bannerText) {
+            banner.hidden = prevHidden;
+            banner.dataset.tone = prevTone;
+            bannerText.textContent = prevText;
+          }
+          void document.body.offsetHeight;
+
+          return {
+            lang: document.documentElement.lang,
+            title: document.getElementById("brand-title")?.textContent || "",
+            scrollHeight: intrinsicHeight,
+            scrollHeightWithBanner,
+            scrollWidth: document.documentElement.scrollWidth,
+            truncatedPresets,
+            presetTexts: presets.map((b) => b.textContent || ""),
+          };
+        })()`,
+        true,
+      );
+    };
+
+    const layout380En = await measurePopupLayout(380, "en");
+    assert.equal(layout380En.title, "VolPitch");
+    assert.ok(
+      layout380En.scrollHeight <= 575 && layout380En.scrollHeightWithBanner <= 575,
+      `Idle EN popup at 380px exceeded 575px ceiling: scrollHeight=${layout380En.scrollHeight}px, withBanner=${layout380En.scrollHeightWithBanner}px`,
+    );
+    assert.ok(
+      layout380En.scrollWidth <= 380,
+      `EN popup at 380px has horizontal overflow: scrollWidth=${layout380En.scrollWidth}px`,
+    );
+    assert.deepEqual(
+      layout380En.truncatedPresets,
+      [],
+      `EN preset buttons truncated at 380px: ${JSON.stringify(layout380En.truncatedPresets)}`,
+    );
+
+    const layout380Zh = await measurePopupLayout(380, "zh-CN");
+    assert.equal(layout380Zh.title, "VolPitch 音扬");
+    assert.ok(
+      layout380Zh.scrollHeight <= 575 && layout380Zh.scrollHeightWithBanner <= 575,
+      `Idle zh-CN popup at 380px exceeded 575px ceiling: scrollHeight=${layout380Zh.scrollHeight}px, withBanner=${layout380Zh.scrollHeightWithBanner}px`,
+    );
+    console.log(
+      `[CDP Layout Audit] EN 380px: ${layout380En.scrollHeight}px (with banner: ${layout380En.scrollHeightWithBanner}px) | zh-CN 380px: ${layout380Zh.scrollHeight}px (with banner: ${layout380Zh.scrollHeightWithBanner}px)`,
+    );
+    assert.ok(
+      layout380Zh.scrollWidth <= 380,
+      `zh-CN popup at 380px has horizontal overflow: scrollWidth=${layout380Zh.scrollWidth}px`,
+    );
+    assert.deepEqual(
+      layout380Zh.truncatedPresets,
+      [],
+      `zh-CN preset buttons truncated at 380px: ${JSON.stringify(layout380Zh.truncatedPresets)}`,
+    );
+
+    // Responsive check at 340px (Firefox Android narrow viewport)
+    const layout340Zh = await measurePopupLayout(340, "zh-CN");
+    assert.ok(
+      layout340Zh.scrollWidth <= 340,
+      `zh-CN popup at 340px has horizontal overflow: scrollWidth=${layout340Zh.scrollWidth}px`,
+    );
+    assert.deepEqual(
+      layout340Zh.truncatedPresets,
+      [],
+      `zh-CN preset buttons truncated at 340px: ${JSON.stringify(layout340Zh.truncatedPresets)}`,
+    );
+
+    // Switch back to 380px EN and test 3-state theme cycle
+    await measurePopupLayout(380, "en");
+    const themeCycle = await popupCdp.evaluate<{
       themeAfter1: string | null;
       themeAfter2: string | null;
     }>(
-      `(async () => {
-        const langBtn = document.getElementById("lang-btn");
-        const titleEl = document.getElementById("brand-title");
-        if (document.documentElement.lang !== "en") langBtn?.click();
-        await new Promise((r) => setTimeout(r, 40));
-        const enTitle = titleEl?.textContent || "";
-        langBtn?.click();
-        await new Promise((r) => setTimeout(r, 40));
-        const zhTitle = titleEl?.textContent || "";
-        // Switch back to EN for consistent readout assertions below
-        langBtn?.click();
-        await new Promise((r) => setTimeout(r, 40));
-
+      `(() => {
         const themeBtn = document.getElementById("theme-btn");
         themeBtn?.click();
         const themeAfter1 = document.documentElement.getAttribute("data-theme");
         themeBtn?.click();
         const themeAfter2 = document.documentElement.getAttribute("data-theme");
         themeBtn?.click(); // back to auto
-        return { enTitle, zhTitle, themeAfter1, themeAfter2 };
+        return { themeAfter1, themeAfter2 };
       })()`,
-      true,
+      false,
     );
-    assert.equal(uiSwitchCheck.enTitle, "VolPitch");
-    assert.equal(uiSwitchCheck.zhTitle, "VolPitch 音扬");
-    assert.equal(uiSwitchCheck.themeAfter1, "light");
-    assert.equal(uiSwitchCheck.themeAfter2, "dark");
+    assert.equal(themeCycle.themeAfter1, "light");
+    assert.equal(themeCycle.themeAfter2, "dark");
 
     const fxTabId: number = attachedState.fxTabId;
 
@@ -697,7 +806,28 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
     assert.equal(mediaProps.playbackRate, 1.5);
     assert.equal(mediaProps.preservesPitch, true);
 
-    // 2. Test A-B Loop wrap-around in live playback!
+    // 1b. Test direct positive -> negative pitch sign flip (+4st -> -4st) live with zero errors!
+    const flipped = await popupCdp.evaluate<any>(
+      `(async () => {
+        const downBtn = document.getElementById("pitch-semi-down");
+        for (let i = 0; i < 8; i++) downBtn?.click();
+        await new Promise((r) => setTimeout(r, 180));
+        const res = await chrome.runtime.sendMessage({
+          type: "VOLPITCH_BG_GET_TAB_STATE",
+          tabId: ${fxTabId}
+        });
+        return {
+          pitchReadout: document.getElementById("pitch-semi-value")?.textContent,
+          state: res?.data ?? null
+        };
+      })()`,
+      true,
+    );
+    assert.match(flipped.pitchReadout, /-4/);
+    assert.equal(flipped.state.settings.semitones, -4);
+    assert.equal(flipped.state.status.pitchActive, true);
+
+    // 2. Test A-B Loop wrap-around & visual timeline markers in live playback!
     // Seek audio to 0.4s -> Set A -> seek to 0.85s -> Set B -> let audio run past 0.85s -> verify loopCount >= 1!
     await pageCdp.evaluate(
       `(() => {

@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   AB_MIN_GAP_SEC,
+  AUDIO_PARAM_SMOOTH_TAU_SEC,
   PITCH_BASE_DELAY_SEC,
   PITCH_BUFFER_LENGTH,
+  PITCH_MAX_DELAY_SEC,
   PITCH_WINDOW_SEC,
   clampCents,
   clampEqGain,
@@ -14,14 +16,21 @@ import {
   computeMeterLevels,
   computePitchModulation,
   createEmptyAbLoop,
+  evaluatePitchTransitionDelayBounds,
   formatTimeSec,
   generatePitchModulationChannels,
   hann4PhaseSum,
   hann4PhaseWeight,
+  initAudioParam,
+  isLiveMediaDuration,
   isPitchBypass,
   reduceAbLoop,
+  sanitizeAbLoopAction,
+  selectPrimaryMediaIndex,
   semitonesAndCentsToRatio,
+  smoothAudioParam,
   volumePercentToGain,
+  type AudioParamLike,
 } from "../src/audio/dsp-math.js";
 import {
   SOUND_PRESETS,
@@ -33,9 +42,12 @@ import {
 } from "../src/shared/presets.js";
 import {
   MAX_SAVED_SITES,
+  classifyTabNavigationTransition,
   isSupportedPageUrl,
+  isTrustedRuntimeSender,
   normalizeHostname,
   parseSiteProfilesMap,
+  removeTabFromSessionMap,
   serializeSiteProfilesMap,
 } from "../src/shared/storage.js";
 import type { PresetId, SiteProfile } from "../src/shared/types.js";
@@ -379,4 +391,233 @@ test("Presets, badge visual formatter, and site profile serializer enforce schem
   assert.equal(Object.keys(serialized).length, MAX_SAVED_SITES);
   assert.ok("site274.example.com" in serialized);
   assert.ok(!("site0.example.com" in serialized));
+});
+
+test("Round 2 regression: click-free AudioParam smoothing uses cancelAndHoldAtTime + setTargetAtTime with zero direct .value writes", () => {
+  const calls: string[] = [];
+  let directWrites = 0;
+  const mockParamWithHold: AudioParamLike = {
+    get value() {
+      return 1.0;
+    },
+    set value(_v: number) {
+      directWrites++;
+    },
+    setValueAtTime(v, t) {
+      calls.push(`setValueAtTime(${v},${t})`);
+    },
+    setTargetAtTime(v, t, tau) {
+      calls.push(`setTargetAtTime(${v},${t},${tau})`);
+    },
+    cancelScheduledValues(t) {
+      calls.push(`cancelScheduledValues(${t})`);
+    },
+    cancelAndHoldAtTime(t) {
+      calls.push(`cancelAndHoldAtTime(${t})`);
+    },
+  } as AudioParamLike;
+
+  initAudioParam(mockParamWithHold, 1, 0);
+  smoothAudioParam(mockParamWithHold, 3.0, 2.5);
+  assert.equal(directWrites, 0, "Direct .value writes must never occur");
+  assert.deepEqual(calls, [
+    "setValueAtTime(1,0)",
+    "cancelAndHoldAtTime(2.5)",
+    `setTargetAtTime(3,2.5,${AUDIO_PARAM_SMOOTH_TAU_SEC})`,
+  ]);
+
+  // Fallback runtime without cancelAndHoldAtTime
+  const fallbackCalls: string[] = [];
+  const mockFallback: AudioParamLike = {
+    value: 1.5,
+    setValueAtTime(v, t) {
+      fallbackCalls.push(`setValueAtTime(${v},${t})`);
+    },
+    setTargetAtTime(v, t, tau) {
+      fallbackCalls.push(`setTargetAtTime(${v},${t},${tau})`);
+    },
+    cancelScheduledValues(t) {
+      fallbackCalls.push(`cancelScheduledValues(${t})`);
+    },
+  };
+  smoothAudioParam(mockFallback, 0, 4.0, 0.015);
+  assert.deepEqual(fallbackCalls, [
+    "cancelScheduledValues(4)",
+    "setValueAtTime(1.5,4)",
+    "setTargetAtTime(0,4,0.015)",
+  ]);
+});
+
+test("Round 2 regression: positive <-> negative pitch sign flips stay strictly inside [d0, PITCH_MAX_DELAY_SEC]", () => {
+  const pairs: Array<[number, number, number, number]> = [
+    [4, 0, -4, 0],
+    [-4, 0, 4, 0],
+    [12, 50, -12, -50],
+    [-12, -50, 12, 50],
+    [0, 0, 12, 0],
+    [0, 0, -12, 0],
+    [1, 10, -1, -10],
+  ];
+
+  for (const [s1, c1, s2, c2] of pairs) {
+    const { minDelaySec, maxDelaySec } = evaluatePitchTransitionDelayBounds(s1, c1, s2, c2, 50);
+    assert.ok(
+      minDelaySec >= PITCH_BASE_DELAY_SEC - 1e-12,
+      `Sign flip (${s1}st/${c1}c -> ${s2}st/${c2}c) dipped below base delay: ${minDelaySec}`,
+    );
+    assert.ok(
+      maxDelaySec <= PITCH_MAX_DELAY_SEC,
+      `Sign flip (${s1}st/${c1}c -> ${s2}st/${c2}c) exceeded maxDelayTime: ${maxDelaySec}`,
+    );
+  }
+});
+
+test("Round 2 regression: live streams (Infinity duration) cleanly disable A-B loop and sanitize actions", () => {
+  assert.equal(isLiveMediaDuration(Number.POSITIVE_INFINITY), true);
+  assert.equal(isLiveMediaDuration(120), false);
+  assert.equal(isLiveMediaDuration(Number.NaN), false);
+
+  const activeLoop = { aTime: 2, bTime: 10, enabled: true, loopCount: 3 };
+  for (const action of [
+    { kind: "set-a" as const },
+    { kind: "set-b" as const },
+    { kind: "toggle" as const },
+    { kind: "nudge-a" as const, deltaSec: 0.5 },
+    { kind: "nudge-b" as const, deltaSec: -0.5 },
+    { kind: "tick" as const },
+  ]) {
+    const res = reduceAbLoop(activeLoop, action, 50, Number.POSITIVE_INFINITY);
+    assert.deepEqual(res.state, createEmptyAbLoop());
+    assert.equal(res.seekTo, null);
+  }
+
+  assert.equal(sanitizeAbLoopAction({ kind: "evil-action" }), null);
+  assert.deepEqual(sanitizeAbLoopAction({ kind: "nudge-a", deltaSec: 999 }), {
+    kind: "nudge-a",
+    deltaSec: 10,
+  });
+});
+
+test("Round 2 regression: selectPrimaryMediaIndex prefers playing unmuted media over muted background videos", () => {
+  const idx = selectPrimaryMediaIndex([
+    // Background muted autoplay promo banner
+    { paused: false, ended: false, muted: true, volume: 1, readyState: 4, duration: 30, areaPx: 300000 },
+    // User's active unmuted video
+    { paused: false, ended: false, muted: false, volume: 0.8, readyState: 4, duration: 600, areaPx: 900000 },
+    // Paused video further down page
+    { paused: true, ended: false, muted: false, volume: 1, readyState: 4, duration: 3600, areaPx: 500000 },
+  ]);
+  assert.equal(idx, 1);
+
+  // When all paused, choose unmuted loaded video with longest duration
+  const pausedIdx = selectPrimaryMediaIndex([
+    { paused: true, ended: false, muted: true, volume: 0, readyState: 4, duration: 900 },
+    { paused: true, ended: false, muted: false, volume: 1, readyState: 4, duration: 120 },
+    { paused: true, ended: false, muted: false, volume: 1, readyState: 4, duration: 2400 },
+  ]);
+  assert.equal(pausedIdx, 2);
+
+  assert.equal(selectPrimaryMediaIndex([]), -1);
+});
+
+test("Round 2 regression: classifyMediaCorsSafety inspects <source> child URLs safely", () => {
+  assert.deepEqual(
+    classifyMediaCorsSafety({
+      currentSrc: "",
+      src: "",
+      sourceChildUrls: ["https://cdn.other-host.example/audio.mp3"],
+      crossOrigin: null,
+      pageOrigin: "https://app.example",
+    }),
+    { safeForWebAudio: false, kind: "cross-origin-unverified" },
+  );
+
+  assert.deepEqual(
+    classifyMediaCorsSafety({
+      currentSrc: "",
+      src: "",
+      sourceChildUrls: ["https://cdn.other-host.example/audio.mp3"],
+      crossOrigin: "",
+      pageOrigin: "https://app.example",
+    }),
+    { safeForWebAudio: true, kind: "cors-enabled" },
+  );
+
+  assert.deepEqual(
+    classifyMediaCorsSafety({
+      currentSrc: "",
+      src: "",
+      sourceChildUrls: ["/media/lesson.mp3"],
+      crossOrigin: null,
+      pageOrigin: "https://app.example",
+    }),
+    { safeForWebAudio: true, kind: "same-origin" },
+  );
+});
+
+test("Round 2 regression: background tab cleanup, SPA vs cross-origin transitions, and strict sender verification", () => {
+  const map = {
+    "11": { settings: cloneDefaultSettings(), abLoop: createEmptyAbLoop(), hostname: "youtube.com", updatedAt: 1 },
+    "22": { settings: cloneDefaultSettings(), abLoop: createEmptyAbLoop(), hostname: "bilibili.com", updatedAt: 2 },
+  };
+  const afterClose = removeTabFromSessionMap(map, 11);
+  assert.equal("11" in afterClose, false);
+  assert.equal("22" in afterClose, true);
+  assert.equal("11" in map, true, "Original session map must not be mutated");
+
+  assert.equal(
+    classifyTabNavigationTransition({
+      previousHostname: "youtube.com",
+      newHostname: "example.com",
+      hasRememberedProfile: false,
+      hasActiveSession: true,
+    }),
+    "clear-stale",
+  );
+  assert.equal(
+    classifyTabNavigationTransition({
+      previousHostname: "www.youtube.com",
+      newHostname: "www.youtube.com",
+      hasRememberedProfile: false,
+      hasActiveSession: true,
+    }),
+    "reapply-session",
+  );
+  assert.equal(
+    classifyTabNavigationTransition({
+      previousHostname: "example.com",
+      newHostname: "music.youtube.com",
+      hasRememberedProfile: true,
+      hasActiveSession: false,
+    }),
+    "apply-profile",
+  );
+  assert.equal(
+    classifyTabNavigationTransition({
+      previousHostname: null,
+      newHostname: "news.example.com",
+      hasRememberedProfile: false,
+      hasActiveSession: false,
+    }),
+    "noop",
+  );
+
+  // Strict runtime sender validation
+  assert.equal(
+    isTrustedRuntimeSender({ id: "volpitch-ext-id", url: "chrome-extension://volpitch-ext-id/popup.html" }, "volpitch-ext-id", true),
+    true,
+  );
+  assert.equal(
+    isTrustedRuntimeSender({ id: "volpitch-ext-id", url: "moz-extension://uuid/popup.html" }, "volpitch-ext-id", true),
+    true,
+  );
+  assert.equal(
+    isTrustedRuntimeSender({ id: "other-ext-id", url: "chrome-extension://other-ext-id/popup.html" }, "volpitch-ext-id", true),
+    false,
+  );
+  assert.equal(
+    isTrustedRuntimeSender({ id: "volpitch-ext-id", url: "https://untrusted.example/page" }, "volpitch-ext-id", true),
+    false,
+  );
+  assert.equal(isTrustedRuntimeSender(null, "volpitch-ext-id", true), false);
 });

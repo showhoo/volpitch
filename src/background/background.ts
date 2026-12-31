@@ -5,11 +5,15 @@
  *  - Firefox 140.0+ Desktop & Android 142.0+ (Event Page via background.scripts)
  *  - Chrome / Edge 120+ (Service Worker via background.service_worker)
  *
- * Zero global-only state: per-tab active settings persist in `storage.session`
- * (surviving Service Worker restarts), and per-site profiles persist in `storage.local`.
+ * Security & Lifecycle Hardening:
+ *  - Strictly verifies `sender.id === ext.runtime.id` and extension origin on runtime messages.
+ *  - Persists active per-tab states in `storage.session` and purges closed tabs on `tabs.onRemoved`.
+ *  - Handles both full-page cross-origin navigations and SPA URL transitions (YouTube/Bilibili)
+ *    via `tabs.onUpdated`.
+ *  - Detects revoked host permissions gracefully on Firefox MV3 via `permissions.contains`.
  */
 
-import { clampVolume, createEmptyAbLoop } from "../audio/dsp-math.js";
+import { clampVolume, createEmptyAbLoop, sanitizeAbLoopAction } from "../audio/dsp-math.js";
 import {
   cloneDefaultSettings,
   formatBadgeState,
@@ -17,14 +21,17 @@ import {
   sanitizeAudioSettings,
 } from "../shared/presets.js";
 import {
+  classifyTabNavigationTransition,
   getSiteProfile,
   isSupportedPageUrl,
+  isTrustedRuntimeSender,
   normalizeHostname,
   removeSiteProfile,
+  removeTabFromSessionMap,
   saveSiteProfile,
+  type StoredTabSessionEntry,
 } from "../shared/storage.js";
 import type {
-  AbLoopAction,
   AbLoopState,
   AudioSettings,
   MediaStatusSnapshot,
@@ -40,13 +47,11 @@ const ext: any = g.browser ?? g.chrome;
 
 const SESSION_TABS_KEY = "volpitch_tab_states_v1";
 
-interface StoredTabEntry {
-  settings: AudioSettings;
-  abLoop: AbLoopState;
-  updatedAt: number;
-}
+const memoryFallbackMap: Record<string, StoredTabSessionEntry> = {};
 
-const memoryFallbackMap: Record<string, StoredTabEntry> = {};
+function isValidTabId(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
 
 function emptyStatus(): MediaStatusSnapshot {
   return {
@@ -55,6 +60,7 @@ function emptyStatus(): MediaStatusSnapshot {
     corsDegradedCount: 0,
     corsDegraded: false,
     playing: false,
+    isLiveStream: false,
     currentTime: 0,
     duration: 0,
     audioContextState: "uninitialized",
@@ -64,7 +70,7 @@ function emptyStatus(): MediaStatusSnapshot {
   };
 }
 
-async function readSessionMap(): Promise<Record<string, StoredTabEntry>> {
+async function readSessionMap(): Promise<Record<string, StoredTabSessionEntry>> {
   const sessionArea = ext?.storage?.session;
   if (!sessionArea?.get) {
     return { ...memoryFallbackMap };
@@ -73,7 +79,7 @@ async function readSessionMap(): Promise<Record<string, StoredTabEntry>> {
     const res = await sessionArea.get(SESSION_TABS_KEY);
     const raw = res?.[SESSION_TABS_KEY];
     if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      return raw as Record<string, StoredTabEntry>;
+      return raw as Record<string, StoredTabSessionEntry>;
     }
     return {};
   } catch {
@@ -81,7 +87,7 @@ async function readSessionMap(): Promise<Record<string, StoredTabEntry>> {
   }
 }
 
-async function writeSessionMap(map: Record<string, StoredTabEntry>): Promise<void> {
+async function writeSessionMap(map: Record<string, StoredTabSessionEntry>): Promise<void> {
   Object.keys(memoryFallbackMap).forEach((k) => delete memoryFallbackMap[k]);
   Object.assign(memoryFallbackMap, map);
 
@@ -94,13 +100,14 @@ async function writeSessionMap(map: Record<string, StoredTabEntry>): Promise<voi
   }
 }
 
-async function getTabStoredEntry(tabId: number): Promise<StoredTabEntry | null> {
+async function getTabStoredEntry(tabId: number): Promise<StoredTabSessionEntry | null> {
   const map = await readSessionMap();
   const entry = map[String(tabId)];
   if (!entry) return null;
   return {
     settings: sanitizeAudioSettings(entry.settings),
     abLoop: entry.abLoop ?? createEmptyAbLoop(),
+    hostname: entry.hostname ?? null,
     updatedAt: entry.updatedAt ?? Date.now(),
   };
 }
@@ -109,26 +116,44 @@ async function setTabStoredEntry(
   tabId: number,
   settings: AudioSettings,
   abLoop: AbLoopState,
+  hostname?: string | null,
 ): Promise<void> {
   const map = await readSessionMap();
   const clean = sanitizeAudioSettings(settings);
   if (isDefaultAudioSettings(clean, abLoop)) {
-    delete map[String(tabId)];
-  } else {
-    map[String(tabId)] = {
-      settings: clean,
-      abLoop,
-      updatedAt: Date.now(),
-    };
+    const pruned = removeTabFromSessionMap(map, tabId);
+    await writeSessionMap(pruned);
+    return;
   }
+  map[String(tabId)] = {
+    settings: clean,
+    abLoop,
+    hostname: hostname ?? map[String(tabId)]?.hostname ?? null,
+    updatedAt: Date.now(),
+  };
   await writeSessionMap(map);
 }
 
 async function deleteTabStoredEntry(tabId: number): Promise<void> {
   const map = await readSessionMap();
   if (String(tabId) in map) {
-    delete map[String(tabId)];
-    await writeSessionMap(map);
+    const pruned = removeTabFromSessionMap(map, tabId);
+    await writeSessionMap(pruned);
+  }
+}
+
+async function hasHostAccessForUrl(url: string | undefined): Promise<boolean> {
+  if (!url || !isSupportedPageUrl(url)) return false;
+  const permsApi = ext?.permissions;
+  if (!permsApi?.contains) return true;
+  try {
+    const origin = new URL(url).origin;
+    const hasSpecific = await permsApi.contains({ origins: [`${origin}/*`] });
+    if (hasSpecific) return true;
+    const schemeWildcard = url.startsWith("https://") ? "https://*/*" : "http://*/*";
+    return Boolean(await permsApi.contains({ origins: [schemeWildcard] }));
+  } catch {
+    return true;
   }
 }
 
@@ -187,7 +212,7 @@ async function ensureControllerInjected(tabId: number): Promise<boolean> {
 async function getTabByIdOrActive(tabId?: number): Promise<any | null> {
   if (!ext?.tabs) return null;
   try {
-    if (typeof tabId === "number") {
+    if (isValidTabId(tabId)) {
       return await ext.tabs.get(tabId);
     }
     const tabs = await ext.tabs.query({ active: true, currentWindow: true });
@@ -205,12 +230,12 @@ async function listAudioTabs(activeTabId: number): Promise<TabAudioSummary[]> {
     const summaries: TabAudioSummary[] = [];
 
     for (const tab of allTabs) {
-      if (typeof tab.id !== "number") continue;
+      if (!isValidTabId(tab.id)) continue;
       const entry = sessionMap[String(tab.id)];
       const controlled = Boolean(entry);
       const audible = Boolean(tab.audible);
       const mutedInfo = Boolean(tab.mutedInfo?.muted);
-      if (!audible && !controlled && tab.id !== activeTabId) continue;
+      if (!audible && !controlled) continue;
 
       const settings = entry ? sanitizeAudioSettings(entry.settings) : cloneDefaultSettings();
       const badge = formatBadgeState(settings, entry?.abLoop);
@@ -247,6 +272,7 @@ async function applySettingsToTab(
   tabUrl?: string,
 ): Promise<{ settings: AudioSettings; status: MediaStatusSnapshot }> {
   const settings = sanitizeAudioSettings(rawSettings);
+  const host = normalizeHostname(tabUrl);
   const injected = await ensureControllerInjected(tabId);
   let status = emptyStatus();
 
@@ -260,11 +286,9 @@ async function applySettingsToTab(
     }
   }
 
-  await setTabStoredEntry(tabId, settings, status.abLoop);
+  await setTabStoredEntry(tabId, settings, status.abLoop, host);
   await updateTabBadge(tabId, settings, status.abLoop);
 
-  // If this site is remembered, keep the saved profile in sync
-  const host = normalizeHostname(tabUrl);
   if (host) {
     const existingProfile = await getSiteProfile(host);
     if (existingProfile) {
@@ -303,12 +327,13 @@ async function resetTabAudio(tabId: number, tabUrl?: string): Promise<MediaStatu
 
 async function handleGetTabState(requestedTabId?: number): Promise<TabFullStatePayload> {
   const tab = await getTabByIdOrActive(requestedTabId);
-  if (!tab || typeof tab.id !== "number") {
+  if (!tab || !isValidTabId(tab.id)) {
     return {
       tabId: -1,
       title: "",
       hostname: null,
       supported: false,
+      hostPermissionMissing: false,
       rememberSite: false,
       settings: cloneDefaultSettings(),
       status: emptyStatus(),
@@ -319,13 +344,14 @@ async function handleGetTabState(requestedTabId?: number): Promise<TabFullStateP
   const tabId: number = tab.id;
   const supported = isSupportedPageUrl(tab.url);
   const hostname = normalizeHostname(tab.url);
+  const hostPermissionMissing = supported ? !(await hasHostAccessForUrl(tab.url)) : false;
   const siteProfile = hostname ? await getSiteProfile(hostname) : null;
   const stored = await getTabStoredEntry(tabId);
 
   let settings = stored?.settings ?? siteProfile?.settings ?? cloneDefaultSettings();
   let status = emptyStatus();
 
-  if (supported) {
+  if (supported && !hostPermissionMissing) {
     const injected = await ensureControllerInjected(tabId);
     if (injected) {
       if (!isDefaultAudioSettings(settings, stored?.abLoop)) {
@@ -353,6 +379,7 @@ async function handleGetTabState(requestedTabId?: number): Promise<TabFullStateP
     title: String(tab.title || hostname || ""),
     hostname,
     supported,
+    hostPermissionMissing,
     rememberSite: Boolean(siteProfile),
     settings,
     status,
@@ -361,32 +388,51 @@ async function handleGetTabState(requestedTabId?: number): Promise<TabFullStateP
 }
 
 // ============================================================================
-// Auto-Restore Remembered Sites on Navigation (Zero Overhead on Other Sites!)
+// Auto-Restore Remembered Sites & Cross-Origin / SPA Navigation Handling
 // ============================================================================
 ext?.tabs?.onUpdated?.addListener?.(
-  async (tabId: number, changeInfo: { status?: string }, tab: any) => {
-    if (changeInfo?.status !== "complete") return;
-    if (!tab?.url || !isSupportedPageUrl(tab.url)) return;
+  async (tabId: number, changeInfo: { status?: string; url?: string }, tab: any) => {
+    if (!isValidTabId(tabId)) return;
+    const isComplete = changeInfo?.status === "complete";
+    const isUrlChange = typeof changeInfo?.url === "string";
+    if (!isComplete && !isUrlChange) return;
 
-    const host = normalizeHostname(tab.url);
-    if (!host) return;
+    const currentUrl = changeInfo?.url ?? tab?.url;
+    const host = normalizeHostname(currentUrl);
+    const prev = await getTabStoredEntry(tabId);
+    const profile = host ? await getSiteProfile(host) : null;
 
-    const profile = await getSiteProfile(host);
-    if (!profile) {
-      // If user navigated away from an adjusted tab to an unremembered site, clear stale badge
-      const prev = await getTabStoredEntry(tabId);
-      if (prev) {
-        await deleteTabStoredEntry(tabId);
-        await updateTabBadge(tabId, cloneDefaultSettings(), createEmptyAbLoop());
-      }
+    const transition = classifyTabNavigationTransition({
+      previousHostname: prev?.hostname,
+      newHostname: host,
+      hasRememberedProfile: Boolean(profile),
+      hasActiveSession: Boolean(prev),
+    });
+
+    if (transition === "noop") return;
+
+    if (transition === "clear-stale") {
+      await deleteTabStoredEntry(tabId);
+      await updateTabBadge(tabId, cloneDefaultSettings(), createEmptyAbLoop());
       return;
     }
 
-    await applySettingsToTab(tabId, profile.settings, tab.url);
+    if (!currentUrl || !isSupportedPageUrl(currentUrl)) return;
+    if (!(await hasHostAccessForUrl(currentUrl))) return;
+
+    if (transition === "apply-profile" && profile) {
+      await applySettingsToTab(tabId, profile.settings, currentUrl);
+      return;
+    }
+
+    if (transition === "reapply-session" && prev) {
+      await applySettingsToTab(tabId, prev.settings, currentUrl);
+    }
   },
 );
 
 ext?.tabs?.onRemoved?.addListener?.(async (tabId: number) => {
+  if (!isValidTabId(tabId)) return;
   await deleteTabStoredEntry(tabId);
 });
 
@@ -395,7 +441,8 @@ ext?.tabs?.onRemoved?.addListener?.(async (tabId: number) => {
 // ============================================================================
 ext?.commands?.onCommand?.addListener?.(async (command: string) => {
   const tab = await getTabByIdOrActive();
-  if (!tab || typeof tab.id !== "number" || !isSupportedPageUrl(tab.url)) return;
+  if (!tab || !isValidTabId(tab.id) || !isSupportedPageUrl(tab.url)) return;
+  if (!(await hasHostAccessForUrl(tab.url))) return;
 
   const tabId: number = tab.id;
   if (command === "reset-audio") {
@@ -413,7 +460,7 @@ ext?.commands?.onCommand?.addListener?.(async (command: string) => {
     const nextSettings: AudioSettings = {
       ...base,
       volume: nextVolume,
-      muted: nextVolume === 0 ? true : false,
+      muted: nextVolume === 0,
       presetId: "custom",
     };
     await applySettingsToTab(tabId, nextSettings, tab.url);
@@ -421,14 +468,17 @@ ext?.commands?.onCommand?.addListener?.(async (command: string) => {
 });
 
 // ============================================================================
-// Runtime Message Router (Popup <-> Background)
+// Runtime Message Router (Popup <-> Background) — Strictly Sender-Verified
 // ============================================================================
 ext?.runtime?.onMessage?.addListener?.(
   (
     message: RuntimeMessage,
-    _sender: unknown,
+    sender: { id?: string; url?: string; tab?: { id?: number } } | undefined,
     sendResponse: (res: RuntimeResponse) => void,
   ) => {
+    if (!isTrustedRuntimeSender(sender, ext?.runtime?.id, true)) {
+      return false;
+    }
     if (!message || typeof message !== "object" || typeof message.type !== "string") {
       return false;
     }
@@ -440,12 +490,17 @@ ext?.runtime?.onMessage?.addListener?.(
       try {
         switch (message.type) {
           case "VOLPITCH_BG_GET_TAB_STATE": {
-            const payload = await handleGetTabState(message.tabId);
+            const safeTabId = isValidTabId(message.tabId) ? message.tabId : undefined;
+            const payload = await handleGetTabState(safeTabId);
             sendResponse({ ok: true, data: payload });
             return;
           }
 
           case "VOLPITCH_BG_UPDATE_SETTINGS": {
+            if (!isValidTabId(message.tabId)) {
+              sendResponse({ ok: false, error: "Invalid tabId" });
+              return;
+            }
             const tab = await getTabByIdOrActive(message.tabId);
             const result = await applySettingsToTab(message.tabId, message.settings, tab?.url);
             sendResponse({ ok: true, data: result });
@@ -453,6 +508,10 @@ ext?.runtime?.onMessage?.addListener?.(
           }
 
           case "VOLPITCH_BG_RESET_TAB": {
+            if (!isValidTabId(message.tabId)) {
+              sendResponse({ ok: false, error: "Invalid tabId" });
+              return;
+            }
             const tab = await getTabByIdOrActive(message.tabId);
             const status = await resetTabAudio(message.tabId, tab?.url);
             sendResponse({
@@ -463,24 +522,43 @@ ext?.runtime?.onMessage?.addListener?.(
           }
 
           case "VOLPITCH_BG_AB_ACTION": {
+            if (!isValidTabId(message.tabId)) {
+              sendResponse({ ok: false, error: "Invalid tabId" });
+              return;
+            }
+            const safeAction = sanitizeAbLoopAction(message.action);
+            if (!safeAction) {
+              sendResponse({ ok: false, error: "Invalid A-B loop action" });
+              return;
+            }
+            const tab = await getTabByIdOrActive(message.tabId);
             const injected = await ensureControllerInjected(message.tabId);
             let status = emptyStatus();
             if (injected) {
               const res = await sendMessageToTab<MediaStatusSnapshot>(message.tabId, {
                 type: "VOLPITCH_AB_ACTION",
-                action: message.action as AbLoopAction,
+                action: safeAction,
               });
               if (res?.ok && res.data) status = res.data;
             }
             const stored = await getTabStoredEntry(message.tabId);
             const settings = stored?.settings ?? cloneDefaultSettings();
-            await setTabStoredEntry(message.tabId, settings, status.abLoop);
+            await setTabStoredEntry(
+              message.tabId,
+              settings,
+              status.abLoop,
+              normalizeHostname(tab?.url),
+            );
             await updateTabBadge(message.tabId, settings, status.abLoop);
             sendResponse({ ok: true, data: status });
             return;
           }
 
           case "VOLPITCH_BG_POLL_STATUS": {
+            if (!isValidTabId(message.tabId)) {
+              sendResponse({ ok: false, error: "Invalid tabId" });
+              return;
+            }
             const res = await sendMessageToTab<MediaStatusSnapshot>(message.tabId, {
               type: "VOLPITCH_GET_STATUS",
             });
@@ -491,14 +569,18 @@ ext?.runtime?.onMessage?.addListener?.(
 
           case "VOLPITCH_BG_LIST_TABS": {
             const active = await getTabByIdOrActive();
-            const list = await listAudioTabs(typeof active?.id === "number" ? active.id : -1);
+            const list = await listAudioTabs(isValidTabId(active?.id) ? active.id : -1);
             sendResponse({ ok: true, data: list });
             return;
           }
 
           case "VOLPITCH_BG_FOCUS_TAB": {
+            if (!isValidTabId(message.tabId)) {
+              sendResponse({ ok: false, error: "Invalid tabId" });
+              return;
+            }
             const tab = await getTabByIdOrActive(message.tabId);
-            if (tab && typeof tab.id === "number") {
+            if (tab && isValidTabId(tab.id)) {
               await ext.tabs.update(tab.id, { active: true });
               if (typeof tab.windowId === "number" && ext?.windows?.update) {
                 try {
@@ -513,24 +595,33 @@ ext?.runtime?.onMessage?.addListener?.(
           }
 
           case "VOLPITCH_BG_TOGGLE_TAB_MUTE": {
+            if (!isValidTabId(message.tabId)) {
+              sendResponse({ ok: false, error: "Invalid tabId" });
+              return;
+            }
             const tab = await getTabByIdOrActive(message.tabId);
-            if (tab && typeof tab.id === "number") {
+            if (tab && isValidTabId(tab.id)) {
               const nextMuted = !Boolean(tab.mutedInfo?.muted);
               await ext.tabs.update(tab.id, { muted: nextMuted });
             }
             const active = await getTabByIdOrActive();
-            const list = await listAudioTabs(typeof active?.id === "number" ? active.id : -1);
+            const list = await listAudioTabs(isValidTabId(active?.id) ? active.id : -1);
             sendResponse({ ok: true, data: list });
             return;
           }
 
           case "VOLPITCH_BG_SET_SITE_REMEMBER": {
-            if (message.remember) {
-              await saveSiteProfile(message.hostname, message.settings);
-            } else {
-              await removeSiteProfile(message.hostname);
+            const host = normalizeHostname(message.hostname);
+            if (!host) {
+              sendResponse({ ok: false, error: "Invalid hostname" });
+              return;
             }
-            sendResponse({ ok: true, data: { remember: message.remember } });
+            if (message.remember) {
+              await saveSiteProfile(host, message.settings);
+            } else {
+              await removeSiteProfile(host);
+            }
+            sendResponse({ ok: true, data: { remember: Boolean(message.remember) } });
             return;
           }
         }
