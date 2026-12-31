@@ -159,6 +159,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html {
   accent-color: var(--color-indigo);
   font-family: var(--font-sans);
