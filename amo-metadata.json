@@ -18,8 +18,8 @@
     "zh-CN": "VolPitch 音扬 — 网页音量放大、升降调与倍速"
   },
   "summary": {
-    "en-US": "Video too quiet? Practicing a song in a different key? Boost volume up to 600% with anti-clip protection, shift pitch in semitones or cents, adjust speed, EQ & A-B loop — 100% local, zero telemetry.",
-    "zh-CN": "网页视频声音太小？练歌或扒谱想升降调、慢放复读？最高 600% 音量放大与防爆音限幅、±12 半音与音分微调、0.25×–4× 变速不变调、3 段均衡器与 A-B 循环，全程 100% 本地零联网。"
+    "en-US": "Video too quiet? Practicing a song in another key? Boost volume up to 600% without distortion, shift pitch (±12 semitones), slow down without chipmunk voices, tune 3-band EQ & loop A-B — 100% local.",
+    "zh-CN": "网课电影声音太小听不清？想给歌曲升降调、慢放复读练琴？一键放大音量至 600% 且自动防破音，支持 ±12 半音升降调、0.25×–4× 变速不变声、三段音效与 A–B 循环，全程免费本地。"
   },
   "homepage": {
     "en-US": "https://isot.si/volpitch/",
