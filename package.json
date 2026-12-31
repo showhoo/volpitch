@@ -1,0 +1,56 @@
+{
+  "name": "volpitch",
+  "version": "0.1.0",
+  "description": "VolPitch (音扬) — 100% local, zero-telemetry dual-browser MV3 audio workbench combining 600% volume booster, CSP-proof 4-phase pitch shifter, tempo control, 3-band EQ, and A-B loop practice studio.",
+  "license": "MIT",
+  "author": "showhoo <hello@isot.si>",
+  "homepage": "https://isot.si/volpitch/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/showhoo/volpitch.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "files": [
+    "dist",
+    "extension",
+    "README.md",
+    "README.zh-CN.md",
+    "README.ja.md",
+    "README.ko.md",
+    "README.de.md",
+    "README.fr.md",
+    "README.es.md",
+    "BUILD.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "volpitch",
+    "volume-booster",
+    "pitch-shifter",
+    "transpose",
+    "audio-equalizer",
+    "ab-loop",
+    "playback-speed",
+    "firefox-extension",
+    "chrome-extension",
+    "webextensions",
+    "manifest-v3",
+    "privacy"
+  ],
+  "scripts": {
+    "icons:gen": "node scripts/generate-icons.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/build-extension.mjs",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test dist-tests/tests/*.test.js",
+    "ext:build": "node scripts/build-extension.mjs",
+    "check": "npm run typecheck && npm run build && npm run test && npm run ext:build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.2"
+  }
+}

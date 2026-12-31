@@ -1,0 +1,821 @@
+/**
+ * VolPitch Popup Workbench Controller (`src/ui/popup.ts`).
+ *
+ * Tactile, zero-innerHTML audio control panel for Firefox Desktop, Firefox Android 142+,
+ * and Chrome/Edge 120+. Features live Canvas VU meter, 0–600% volume booster,
+ * 4-phase Hann pitch shifter, tempo control, 5 presets, 3-band EQ, A-B practice loop,
+ * multi-tab audio switcher, per-site memory, 3-state theme, and instant EN / zh-CN toggle.
+ */
+
+import {
+  clampCents,
+  clampEqGain,
+  clampSemitones,
+  clampSpeed,
+  clampVolume,
+  createEmptyAbLoop,
+  formatTimeSec,
+} from "../audio/dsp-math.js";
+import { clearChildren, el, ICONS, svgIcon } from "../shared/dom.js";
+import {
+  applyThemeToDocument,
+  cycleThemePreference,
+  detectDefaultLanguage,
+  formatThemeButtonLabel,
+  presetLabel,
+  sendRuntimeMessage,
+  uiText,
+} from "../shared/platform.js";
+import { applyPreset, cloneDefaultSettings } from "../shared/presets.js";
+import { loadUiPreferences, saveUiPreferences } from "../shared/storage.js";
+import type {
+  AbLoopAction,
+  AudioSettings,
+  MediaStatusSnapshot,
+  PresetId,
+  TabAudioSummary,
+  TabFullStatePayload,
+  UiPreferences,
+} from "../shared/types.js";
+
+const PRESET_ORDER: PresetId[] = ["flat", "voice", "bass", "night", "practice"];
+
+function byId<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`Missing DOM element #${id}`);
+  return node as T;
+}
+
+function syncSliderCssVars(slider: HTMLInputElement, valueText?: string): void {
+  slider.style.setProperty("--attr-min", slider.min || "0");
+  slider.style.setProperty("--attr-max", slider.max || "100");
+  slider.style.setProperty("--control-value", slider.value);
+  if (valueText !== undefined) {
+    slider.setAttribute("aria-valuetext", valueText);
+  }
+}
+
+class VolPitchPopupApp {
+  private prefs: UiPreferences = {
+    language: detectDefaultLanguage(),
+    theme: "auto",
+    eqExpanded: false,
+    abExpanded: false,
+  };
+
+  private tabId = -1;
+  private hostname: string | null = null;
+  private supported = true;
+  private rememberSite = false;
+  private settings: AudioSettings = cloneDefaultSettings();
+  private status: MediaStatusSnapshot = {
+    mediaCount: 0,
+    attachedCount: 0,
+    corsDegradedCount: 0,
+    corsDegraded: false,
+    playing: false,
+    currentTime: 0,
+    duration: 0,
+    audioContextState: "uninitialized",
+    pitchActive: false,
+    abLoop: createEmptyAbLoop(),
+    meter: { rms: 0, peak: 0, db: -60, clipping: false, active: false },
+  };
+  private audioTabs: TabAudioSummary[] = [];
+
+  private peakHold = 0;
+  private peakHoldFrames = 0;
+  private pollTimer: number | null = null;
+  private pushDebounceTimer: number | null = null;
+
+  // Cached DOM references
+  private readonly brandTitle = byId<HTMLSpanElement>("brand-title");
+  private readonly brandBadge = byId<HTMLSpanElement>("brand-badge");
+  private readonly themeBtn = byId<HTMLButtonElement>("theme-btn");
+  private readonly langBtn = byId<HTMLButtonElement>("lang-btn");
+  private readonly resetBtn = byId<HTMLButtonElement>("reset-btn");
+  private readonly noticeBanner = byId<HTMLDivElement>("notice-banner");
+  private readonly vuCanvas = byId<HTMLCanvasElement>("vu-canvas");
+  private readonly meterDb = byId<HTMLSpanElement>("meter-db");
+
+  private readonly lblVolume = byId<HTMLLabelElement>("lbl-volume");
+  private readonly muteBtn = byId<HTMLButtonElement>("mute-btn");
+  private readonly volumeReadout = byId<HTMLOutputElement>("volume-readout");
+  private readonly volumeSlider = byId<HTMLInputElement>("volume-slider");
+  private readonly volumeQuickRow = byId<HTMLDivElement>("volume-quick-row");
+
+  private readonly lblPitch = byId<HTMLSpanElement>("lbl-pitch");
+  private readonly pitchModePill = byId<HTMLSpanElement>("pitch-mode-pill");
+  private readonly pitchOctDown = byId<HTMLButtonElement>("pitch-oct-down");
+  private readonly pitchSemiDown = byId<HTMLButtonElement>("pitch-semi-down");
+  private readonly pitchSemiValue = byId<HTMLButtonElement>("pitch-semi-value");
+  private readonly pitchSemiUp = byId<HTMLButtonElement>("pitch-semi-up");
+  private readonly pitchOctUp = byId<HTMLButtonElement>("pitch-oct-up");
+  private readonly lblCents = byId<HTMLLabelElement>("lbl-cents");
+  private readonly centsSlider = byId<HTMLInputElement>("cents-slider");
+  private readonly centsReadout = byId<HTMLButtonElement>("cents-readout");
+
+  private readonly lblSpeed = byId<HTMLLabelElement>("lbl-speed");
+  private readonly speedPitchChip = byId<HTMLSpanElement>("speed-pitch-chip");
+  private readonly speedReadout = byId<HTMLOutputElement>("speed-readout");
+  private readonly speedSlider = byId<HTMLInputElement>("speed-slider");
+  private readonly speedQuickRow = byId<HTMLDivElement>("speed-quick-row");
+
+  private readonly lblPresets = byId<HTMLSpanElement>("lbl-presets");
+  private readonly presetsRow = byId<HTMLDivElement>("presets-row");
+
+  private readonly eqDrawer = byId<HTMLDetailsElement>("eq-drawer");
+  private readonly lblEqDrawer = byId<HTMLSpanElement>("lbl-eq-drawer");
+  private readonly eqSummaryBadge = byId<HTMLSpanElement>("eq-summary-badge");
+  private readonly lblEqBass = byId<HTMLLabelElement>("lbl-eq-bass");
+  private readonly lblEqMid = byId<HTMLLabelElement>("lbl-eq-mid");
+  private readonly lblEqTreble = byId<HTMLLabelElement>("lbl-eq-treble");
+  private readonly eqBassSlider = byId<HTMLInputElement>("eq-bass");
+  private readonly eqMidSlider = byId<HTMLInputElement>("eq-mid");
+  private readonly eqTrebleSlider = byId<HTMLInputElement>("eq-treble");
+  private readonly valEqBass = byId<HTMLOutputElement>("val-eq-bass");
+  private readonly valEqMid = byId<HTMLOutputElement>("val-eq-mid");
+  private readonly valEqTreble = byId<HTMLOutputElement>("val-eq-treble");
+  private readonly chkMono = byId<HTMLInputElement>("chk-mono");
+  private readonly lblMono = byId<HTMLSpanElement>("lbl-mono");
+  private readonly chkLimiter = byId<HTMLInputElement>("chk-limiter");
+  private readonly lblLimiter = byId<HTMLSpanElement>("lbl-limiter");
+
+  private readonly abDrawer = byId<HTMLDetailsElement>("ab-drawer");
+  private readonly lblAbDrawer = byId<HTMLSpanElement>("lbl-ab-drawer");
+  private readonly abSummaryBadge = byId<HTMLSpanElement>("ab-summary-badge");
+  private readonly abRangeBar = byId<HTMLDivElement>("ab-range-bar");
+  private readonly abPlayhead = byId<HTMLDivElement>("ab-playhead");
+  private readonly abTimeReadout = byId<HTMLSpanElement>("ab-time-readout");
+  private readonly abLoopCount = byId<HTMLSpanElement>("ab-loop-count");
+  private readonly abSetA = byId<HTMLButtonElement>("ab-set-a");
+  private readonly abSetB = byId<HTMLButtonElement>("ab-set-b");
+  private readonly abToggle = byId<HTMLButtonElement>("ab-toggle");
+  private readonly abJumpA = byId<HTMLButtonElement>("ab-jump-a");
+  private readonly abClear = byId<HTMLButtonElement>("ab-clear");
+  private readonly abAMinus = byId<HTMLButtonElement>("ab-a-minus");
+  private readonly abAPlus = byId<HTMLButtonElement>("ab-a-plus");
+  private readonly abBMinus = byId<HTMLButtonElement>("ab-b-minus");
+  private readonly abBPlus = byId<HTMLButtonElement>("ab-b-plus");
+
+  private readonly lblAudioTabs = byId<HTMLSpanElement>("lbl-audio-tabs");
+  private readonly audioTabsList = byId<HTMLUListElement>("audio-tabs-list");
+  private readonly chkRememberSite = byId<HTMLInputElement>("chk-remember-site");
+  private readonly lblRememberSite = byId<HTMLSpanElement>("lbl-remember-site");
+  private readonly siteHostnamePill = byId<HTMLSpanElement>("site-hostname-pill");
+  private readonly liveStatus = byId<HTMLDivElement>("live-status");
+  private readonly shortcutHint = byId<HTMLSpanElement>("shortcut-hint");
+
+  async init(): Promise<void> {
+    this.prefs = await loadUiPreferences(detectDefaultLanguage());
+    applyThemeToDocument(this.prefs.theme);
+    this.eqDrawer.open = this.prefs.eqExpanded;
+    this.abDrawer.open = this.prefs.abExpanded;
+
+    const rawTabParam = new URLSearchParams(window.location.search).get("tabId");
+    const parsedTabId =
+      rawTabParam && /^\d+$/.test(rawTabParam) ? Number.parseInt(rawTabParam, 10) : undefined;
+
+    this.bindEvents();
+    this.renderLocalizedChrome();
+    await this.refreshState(parsedTabId);
+    this.startPolling();
+  }
+
+  private t(key: string): string {
+    return uiText(this.prefs.language, key);
+  }
+
+  private setLiveStatus(text: string): void {
+    this.liveStatus.textContent = text;
+  }
+
+  private bindEvents(): void {
+    this.themeBtn.addEventListener("click", async () => {
+      this.prefs.theme = cycleThemePreference(this.prefs.theme);
+      applyThemeToDocument(this.prefs.theme);
+      this.renderLocalizedChrome();
+      await saveUiPreferences(this.prefs);
+    });
+
+    this.langBtn.addEventListener("click", async () => {
+      this.prefs.language = this.prefs.language === "en" ? "zh-CN" : "en";
+      this.renderLocalizedChrome();
+      this.renderControls();
+      this.renderAudioTabs();
+      await saveUiPreferences(this.prefs);
+    });
+
+    this.resetBtn.addEventListener("click", () => {
+      void this.handleResetAll();
+    });
+
+    this.muteBtn.addEventListener("click", () => {
+      this.updateSettings({ muted: !this.settings.muted, presetId: "custom" }, true);
+    });
+
+    this.volumeSlider.addEventListener("input", () => {
+      const vol = clampVolume(Number(this.volumeSlider.value));
+      this.updateSettings({ volume: vol, muted: vol === 0, presetId: "custom" }, false);
+    });
+
+    this.volumeQuickRow.addEventListener("click", (ev) => {
+      const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button[data-vol]");
+      if (!btn) return;
+      const vol = clampVolume(Number(btn.dataset.vol));
+      this.updateSettings({ volume: vol, muted: false, presetId: "custom" }, true);
+    });
+
+    this.pitchOctDown.addEventListener("click", () => {
+      this.updateSettings(
+        { semitones: clampSemitones(this.settings.semitones - 12), presetId: "custom" },
+        true,
+      );
+    });
+    this.pitchSemiDown.addEventListener("click", () => {
+      this.updateSettings(
+        { semitones: clampSemitones(this.settings.semitones - 1), presetId: "custom" },
+        true,
+      );
+    });
+    this.pitchSemiValue.addEventListener("click", () => {
+      this.updateSettings({ semitones: 0, presetId: "custom" }, true);
+    });
+    this.pitchSemiUp.addEventListener("click", () => {
+      this.updateSettings(
+        { semitones: clampSemitones(this.settings.semitones + 1), presetId: "custom" },
+        true,
+      );
+    });
+    this.pitchOctUp.addEventListener("click", () => {
+      this.updateSettings(
+        { semitones: clampSemitones(this.settings.semitones + 12), presetId: "custom" },
+        true,
+      );
+    });
+
+    this.centsSlider.addEventListener("input", () => {
+      const cents = clampCents(Number(this.centsSlider.value));
+      this.updateSettings({ cents, presetId: "custom" }, false);
+    });
+    this.centsReadout.addEventListener("click", () => {
+      this.updateSettings({ cents: 0, presetId: "custom" }, true);
+    });
+
+    this.speedSlider.addEventListener("input", () => {
+      const speed = clampSpeed(Number(this.speedSlider.value));
+      this.updateSettings({ speed, presetId: "custom" }, false);
+    });
+    this.speedQuickRow.addEventListener("click", (ev) => {
+      const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button[data-speed]");
+      if (!btn) return;
+      const speed = clampSpeed(Number(btn.dataset.speed));
+      this.updateSettings({ speed, presetId: "custom" }, true);
+    });
+
+    const onEqInput = () => {
+      this.updateSettings(
+        {
+          eq: {
+            bass: clampEqGain(Number(this.eqBassSlider.value)),
+            mid: clampEqGain(Number(this.eqMidSlider.value)),
+            treble: clampEqGain(Number(this.eqTrebleSlider.value)),
+          },
+          presetId: "custom",
+        },
+        false,
+      );
+    };
+    this.eqBassSlider.addEventListener("input", onEqInput);
+    this.eqMidSlider.addEventListener("input", onEqInput);
+    this.eqTrebleSlider.addEventListener("input", onEqInput);
+
+    this.chkMono.addEventListener("change", () => {
+      this.updateSettings({ mono: this.chkMono.checked, presetId: "custom" }, true);
+    });
+    this.chkLimiter.addEventListener("change", () => {
+      this.updateSettings({ limiter: this.chkLimiter.checked, presetId: "custom" }, true);
+    });
+
+    this.eqDrawer.addEventListener("toggle", () => {
+      this.prefs.eqExpanded = this.eqDrawer.open;
+      void saveUiPreferences(this.prefs);
+    });
+    this.abDrawer.addEventListener("toggle", () => {
+      this.prefs.abExpanded = this.abDrawer.open;
+      void saveUiPreferences(this.prefs);
+    });
+
+    this.abSetA.addEventListener("click", () => void this.dispatchAbAction({ kind: "set-a" }));
+    this.abSetB.addEventListener("click", () => void this.dispatchAbAction({ kind: "set-b" }));
+    this.abToggle.addEventListener("click", () => void this.dispatchAbAction({ kind: "toggle" }));
+    this.abJumpA.addEventListener("click", () => void this.dispatchAbAction({ kind: "jump-a" }));
+    this.abClear.addEventListener("click", () => void this.dispatchAbAction({ kind: "clear" }));
+    this.abAMinus.addEventListener(
+      "click",
+      () => void this.dispatchAbAction({ kind: "nudge-a", deltaSec: -0.5 }),
+    );
+    this.abAPlus.addEventListener(
+      "click",
+      () => void this.dispatchAbAction({ kind: "nudge-a", deltaSec: 0.5 }),
+    );
+    this.abBMinus.addEventListener(
+      "click",
+      () => void this.dispatchAbAction({ kind: "nudge-b", deltaSec: -0.5 }),
+    );
+    this.abBPlus.addEventListener(
+      "click",
+      () => void this.dispatchAbAction({ kind: "nudge-b", deltaSec: 0.5 }),
+    );
+
+    this.chkRememberSite.addEventListener("change", async () => {
+      if (!this.hostname || this.tabId < 0) return;
+      const remember = this.chkRememberSite.checked;
+      this.rememberSite = remember;
+      await sendRuntimeMessage({
+        type: "VOLPITCH_BG_SET_SITE_REMEMBER",
+        tabId: this.tabId,
+        hostname: this.hostname,
+        remember,
+        settings: this.settings,
+      });
+      this.setLiveStatus(
+        `${remember ? this.t("statusSavedSite") : this.t("statusForgotSite")} ${this.hostname}`,
+      );
+    });
+
+    // Global R shortcut inside popup to reset all
+    document.addEventListener("keydown", (ev) => {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+      const tag = (ev.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" && (ev.target as HTMLInputElement).type === "text") return;
+      if (ev.key === "r" || ev.key === "R") {
+        ev.preventDefault();
+        void this.handleResetAll();
+      }
+    });
+
+    window.addEventListener("unload", () => {
+      if (this.pollTimer !== null) {
+        window.clearInterval(this.pollTimer);
+      }
+    });
+  }
+
+  private renderLocalizedChrome(): void {
+    document.documentElement.lang = this.prefs.language === "zh-CN" ? "zh-CN" : "en";
+    this.brandTitle.textContent = this.t("brandTitle");
+    this.brandBadge.textContent = this.t("brandBadge");
+
+    const themeVisual = formatThemeButtonLabel(this.prefs.language, this.prefs.theme);
+    this.themeBtn.textContent = themeVisual.text;
+    this.themeBtn.setAttribute("aria-label", themeVisual.ariaLabel);
+    this.themeBtn.title = themeVisual.ariaLabel;
+
+    this.langBtn.textContent = this.prefs.language === "zh-CN" ? "中" : "EN";
+    this.langBtn.title = this.prefs.language === "zh-CN" ? "Switch to English" : "切换为简体中文";
+
+    this.resetBtn.textContent = this.t("resetAll");
+    this.resetBtn.title = this.t("resetAllTitle");
+
+    this.lblVolume.textContent = this.t("volumeLabel");
+    this.lblPitch.textContent = this.t("pitchLabel");
+    this.pitchOctDown.textContent = this.t("octaveDown");
+    this.pitchOctUp.textContent = this.t("octaveUp");
+    this.lblCents.textContent = this.t("centsLabel");
+    this.lblSpeed.textContent = this.t("speedLabel");
+    this.speedPitchChip.textContent = this.t("speedPreservesPitch");
+    this.lblPresets.textContent = this.t("presetsLabel");
+    this.lblEqDrawer.textContent = this.t("eqDrawerTitle");
+    this.lblEqBass.textContent = this.t("eqBass");
+    this.lblEqMid.textContent = this.t("eqMid");
+    this.lblEqTreble.textContent = this.t("eqTreble");
+    this.lblMono.textContent = this.t("monoToggle");
+    this.lblLimiter.textContent = this.t("limiterToggle");
+    this.lblAbDrawer.textContent = this.t("abDrawerTitle");
+    this.abSetA.textContent = this.t("abSetA");
+    this.abSetB.textContent = this.t("abSetB");
+    this.abJumpA.textContent = this.t("abJumpA");
+    this.abClear.textContent = this.t("abClear");
+    this.lblAudioTabs.textContent = this.t("audioTabsTitle");
+    this.lblRememberSite.textContent = this.t("rememberSite");
+    this.shortcutHint.textContent = this.t("shortcutHint");
+
+    this.renderPresetsRow();
+  }
+
+  private renderPresetsRow(): void {
+    clearChildren(this.presetsRow);
+    for (const id of PRESET_ORDER) {
+      const active = this.settings.presetId === id;
+      const btn = el("button", {
+        type: "button",
+        className: "chip-btn",
+        text: presetLabel(this.prefs.language, id),
+        disabled: !this.supported,
+        attrs: { "aria-pressed": String(active) },
+        on: {
+          click: () => {
+            const next = applyPreset(id);
+            this.settings = next;
+            this.renderControls();
+            void this.pushSettingsNow();
+          },
+        },
+      });
+      this.presetsRow.appendChild(btn);
+    }
+  }
+
+  private renderControls(): void {
+    const disabled = !this.supported;
+    const dspBlockedByCors = this.status.corsDegraded;
+
+    // Notice banner priority: unsupported page > CORS protection > no media
+    if (!this.supported) {
+      this.noticeBanner.hidden = false;
+      this.noticeBanner.dataset.tone = "warn";
+      this.noticeBanner.textContent = this.t("unsupportedPage");
+    } else if (dspBlockedByCors) {
+      this.noticeBanner.hidden = false;
+      this.noticeBanner.dataset.tone = "warn";
+      this.noticeBanner.textContent = this.t("corsWarning");
+    } else if (this.status.mediaCount === 0) {
+      this.noticeBanner.hidden = false;
+      this.noticeBanner.dataset.tone = "info";
+      this.noticeBanner.textContent = this.t("noMediaDetected");
+    } else {
+      this.noticeBanner.hidden = true;
+    }
+
+    // Volume
+    this.volumeSlider.disabled = disabled;
+    this.volumeSlider.value = String(this.settings.volume);
+    const volText = this.settings.muted ? this.t("mute") : `${this.settings.volume}%`;
+    syncSliderCssVars(this.volumeSlider, volText);
+    this.volumeSlider.dataset.boost = this.settings.volume > 200 ? "high" : "normal";
+    this.volumeReadout.textContent = volText;
+    this.volumeReadout.dataset.boost = this.settings.volume > 200 ? "high" : "normal";
+    this.volumeReadout.dataset.muted = String(this.settings.muted || this.settings.volume === 0);
+
+    this.muteBtn.disabled = disabled;
+    this.muteBtn.setAttribute("aria-pressed", String(this.settings.muted));
+    this.muteBtn.textContent = this.settings.muted ? this.t("unmute") : this.t("mute");
+
+    for (const btn of this.volumeQuickRow.querySelectorAll<HTMLButtonElement>("button[data-vol]")) {
+      btn.disabled = disabled;
+      btn.setAttribute(
+        "aria-pressed",
+        String(!this.settings.muted && Number(btn.dataset.vol) === this.settings.volume),
+      );
+    }
+
+    // Pitch
+    const pitchDisabled = disabled || dspBlockedByCors;
+    const pitchShifted = this.settings.semitones !== 0 || this.settings.cents !== 0;
+    this.pitchModePill.textContent = pitchShifted ? this.t("pitchActive") : this.t("pitchBypass");
+    this.pitchModePill.dataset.active = String(pitchShifted);
+
+    const semiSign = this.settings.semitones > 0 ? "+" : "";
+    this.pitchSemiValue.textContent = `${semiSign}${this.settings.semitones} ${this.t("semitoneUnit")}`;
+    this.pitchOctDown.disabled = pitchDisabled || this.settings.semitones <= -12;
+    this.pitchSemiDown.disabled = pitchDisabled || this.settings.semitones <= -12;
+    this.pitchSemiValue.disabled = pitchDisabled;
+    this.pitchSemiUp.disabled = pitchDisabled || this.settings.semitones >= 12;
+    this.pitchOctUp.disabled = pitchDisabled || this.settings.semitones >= 12;
+
+    this.centsSlider.disabled = pitchDisabled;
+    this.centsSlider.value = String(this.settings.cents);
+    const centsSign = this.settings.cents > 0 ? "+" : "";
+    const centsStr = `${centsSign}${this.settings.cents}${this.t("centsUnit")}`;
+    syncSliderCssVars(this.centsSlider, centsStr);
+    this.centsReadout.textContent = centsStr;
+    this.centsReadout.disabled = pitchDisabled;
+
+    // Speed
+    this.speedSlider.disabled = disabled;
+    this.speedSlider.value = String(this.settings.speed);
+    const speedStr = `${this.settings.speed.toFixed(2)}×`;
+    syncSliderCssVars(this.speedSlider, speedStr);
+    this.speedReadout.textContent = speedStr;
+
+    for (const btn of this.speedQuickRow.querySelectorAll<HTMLButtonElement>("button[data-speed]")) {
+      btn.disabled = disabled;
+      btn.setAttribute(
+        "aria-pressed",
+        String(Math.abs(Number(btn.dataset.speed) - this.settings.speed) < 0.01),
+      );
+    }
+
+    // Presets
+    this.renderPresetsRow();
+
+    // 3-Band EQ & Safety
+    const eqDisabled = disabled || dspBlockedByCors;
+    const fmtDb = (v: number) => `${v > 0 ? "+" : ""}${v} dB`;
+    this.eqBassSlider.disabled = eqDisabled;
+    this.eqMidSlider.disabled = eqDisabled;
+    this.eqTrebleSlider.disabled = eqDisabled;
+    this.eqBassSlider.value = String(this.settings.eq.bass);
+    this.eqMidSlider.value = String(this.settings.eq.mid);
+    this.eqTrebleSlider.value = String(this.settings.eq.treble);
+    syncSliderCssVars(this.eqBassSlider, fmtDb(this.settings.eq.bass));
+    syncSliderCssVars(this.eqMidSlider, fmtDb(this.settings.eq.mid));
+    syncSliderCssVars(this.eqTrebleSlider, fmtDb(this.settings.eq.treble));
+    this.valEqBass.textContent = fmtDb(this.settings.eq.bass);
+    this.valEqMid.textContent = fmtDb(this.settings.eq.mid);
+    this.valEqTreble.textContent = fmtDb(this.settings.eq.treble);
+    this.eqSummaryBadge.textContent = `${this.settings.eq.bass} / ${this.settings.eq.mid} / ${this.settings.eq.treble} dB`;
+
+    this.chkMono.disabled = eqDisabled;
+    this.chkMono.checked = this.settings.mono;
+    this.chkLimiter.disabled = eqDisabled;
+    this.chkLimiter.checked = this.settings.limiter;
+
+    // A-B Loop
+    this.renderAbLoop();
+
+    // Remember for site
+    this.chkRememberSite.disabled = disabled || !this.hostname;
+    this.chkRememberSite.checked = this.rememberSite;
+    this.siteHostnamePill.textContent = this.hostname ?? "—";
+    this.resetBtn.disabled = disabled;
+  }
+
+  private renderAbLoop(): void {
+    const ab = this.status.abLoop;
+    const hasMedia = this.supported && this.status.mediaCount > 0;
+    const hasBoth = ab.aTime !== null && ab.bTime !== null;
+
+    const aStr = formatTimeSec(ab.aTime);
+    const bStr = formatTimeSec(ab.bTime);
+    this.abSummaryBadge.textContent = `${aStr} → ${bStr}`;
+    this.abTimeReadout.textContent = `A ${aStr} · B ${bStr}`;
+    this.abLoopCount.textContent = `${this.t("abLoops")}: ${ab.loopCount}`;
+
+    this.abSetA.disabled = !hasMedia;
+    this.abSetB.disabled = !hasMedia;
+    this.abToggle.disabled = !hasMedia || !hasBoth;
+    this.abToggle.setAttribute("aria-pressed", String(ab.enabled));
+    this.abToggle.textContent = ab.enabled ? this.t("abToggleOn") : this.t("abToggleOff");
+    this.abJumpA.disabled = !hasMedia || ab.aTime === null;
+    this.abClear.disabled = !hasMedia || (ab.aTime === null && ab.bTime === null);
+
+    this.abAMinus.disabled = !hasMedia || ab.aTime === null;
+    this.abAPlus.disabled = !hasMedia || ab.aTime === null;
+    this.abBMinus.disabled = !hasMedia || ab.bTime === null;
+    this.abBPlus.disabled = !hasMedia || ab.bTime === null;
+
+    const dur = this.status.duration > 0 ? this.status.duration : 0;
+    if (dur > 0) {
+      const playPct = Math.min(100, Math.max(0, (this.status.currentTime / dur) * 100));
+      this.abPlayhead.style.left = `${playPct.toFixed(2)}%`;
+      if (ab.aTime !== null && ab.bTime !== null) {
+        const leftPct = Math.min(100, Math.max(0, (ab.aTime / dur) * 100));
+        const rightPct = Math.min(100, Math.max(leftPct, (ab.bTime / dur) * 100));
+        this.abRangeBar.style.left = `${leftPct.toFixed(2)}%`;
+        this.abRangeBar.style.width = `${(rightPct - leftPct).toFixed(2)}%`;
+      } else {
+        this.abRangeBar.style.width = "0%";
+      }
+    } else {
+      this.abPlayhead.style.left = "0%";
+      this.abRangeBar.style.width = "0%";
+    }
+  }
+
+  private renderAudioTabs(): void {
+    clearChildren(this.audioTabsList);
+    if (this.audioTabs.length === 0) {
+      this.audioTabsList.appendChild(
+        el("li", { className: "muted-hint", text: this.t("audioTabsEmpty") }),
+      );
+      return;
+    }
+
+    for (const tab of this.audioTabs) {
+      const focusBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "tab-focus-btn",
+          dataset: { active: String(tab.active) },
+          title: tab.title,
+          on: {
+            click: async () => {
+              await sendRuntimeMessage({ type: "VOLPITCH_BG_FOCUS_TAB", tabId: tab.tabId });
+              await this.refreshState(tab.tabId);
+            },
+          },
+        },
+        [
+          el("span", { className: "tab-title-text", text: tab.title }),
+          tab.badgeText ? el("span", { className: "tab-pill", text: tab.badgeText }) : null,
+        ],
+      );
+
+      const muteTabBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn icon-btn",
+          title: tab.mutedInfo ? this.t("unmute") : this.t("mute"),
+          attrs: {
+            "aria-label": tab.mutedInfo ? this.t("unmute") : this.t("mute"),
+            "aria-pressed": String(tab.mutedInfo),
+          },
+          on: {
+            click: async () => {
+              const res = await sendRuntimeMessage<TabAudioSummary[]>({
+                type: "VOLPITCH_BG_TOGGLE_TAB_MUTE",
+                tabId: tab.tabId,
+              });
+              if (res.ok && Array.isArray(res.data)) {
+                this.audioTabs = res.data;
+                this.renderAudioTabs();
+              }
+            },
+          },
+        },
+        [svgIcon(tab.mutedInfo ? ICONS.volumeMute : ICONS.volumeOn, 13)],
+      );
+
+      this.audioTabsList.appendChild(el("li", { className: "tab-row" }, [focusBtn, muteTabBtn]));
+    }
+  }
+
+  private drawVuMeter(): void {
+    const canvas = this.vuCanvas;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const meter = this.status.meter;
+    const level = Math.min(1, Math.max(0, meter.rms * 1.45));
+
+    if (meter.peak >= this.peakHold) {
+      this.peakHold = meter.peak;
+      this.peakHoldFrames = 10;
+    } else if (this.peakHoldFrames > 0) {
+      this.peakHoldFrames -= 1;
+    } else {
+      this.peakHold = Math.max(0, this.peakHold - 0.04);
+    }
+
+    const segments = 26;
+    const gap = 2;
+    const segW = (w - gap * (segments + 1)) / segments;
+    const litCount = Math.round(level * segments);
+
+    for (let i = 0; i < segments; i++) {
+      const x = gap + i * (segW + gap);
+      const frac = i / segments;
+      if (i < litCount) {
+        if (frac > 0.86) ctx.fillStyle = "#F43F5E";
+        else if (frac > 0.68) ctx.fillStyle = "#F59E0B";
+        else if (frac > 0.4) ctx.fillStyle = "#38BDF8";
+        else ctx.fillStyle = "#6366F1";
+      } else {
+        ctx.fillStyle = "rgba(148, 163, 184, 0.22)";
+      }
+      ctx.fillRect(x, 2, Math.max(1, segW), h - 4);
+    }
+
+    if (this.peakHold > 0.02) {
+      const px = Math.min(w - 3, Math.max(2, Math.round(this.peakHold * (w - 4))));
+      ctx.fillStyle = meter.clipping ? "#F43F5E" : "#F8FAFC";
+      ctx.fillRect(px, 1, 2, h - 2);
+    }
+
+    if (meter.clipping) {
+      this.meterDb.textContent = this.t("meterClip");
+      this.meterDb.dataset.clip = "true";
+    } else if (!meter.active) {
+      this.meterDb.textContent = this.t("meterIdle");
+      this.meterDb.dataset.clip = "false";
+    } else {
+      this.meterDb.textContent = `${meter.db.toFixed(1)} dB`;
+      this.meterDb.dataset.clip = "false";
+    }
+  }
+
+  private updateSettings(patch: Partial<AudioSettings>, immediate: boolean): void {
+    this.settings = {
+      ...this.settings,
+      ...patch,
+      eq: patch.eq ? { ...patch.eq } : { ...this.settings.eq },
+    };
+    this.renderControls();
+
+    if (immediate) {
+      if (this.pushDebounceTimer !== null) {
+        window.clearTimeout(this.pushDebounceTimer);
+        this.pushDebounceTimer = null;
+      }
+      void this.pushSettingsNow();
+    } else {
+      if (this.pushDebounceTimer !== null) {
+        window.clearTimeout(this.pushDebounceTimer);
+      }
+      this.pushDebounceTimer = window.setTimeout(() => {
+        this.pushDebounceTimer = null;
+        void this.pushSettingsNow();
+      }, 28);
+    }
+  }
+
+  private async pushSettingsNow(): Promise<void> {
+    if (!this.supported || this.tabId < 0) return;
+    const res = await sendRuntimeMessage<{
+      settings: AudioSettings;
+      status: MediaStatusSnapshot;
+    }>({
+      type: "VOLPITCH_BG_UPDATE_SETTINGS",
+      tabId: this.tabId,
+      settings: this.settings,
+    });
+    if (res.ok && res.data) {
+      this.status = res.data.status;
+      this.renderAbLoop();
+      this.drawVuMeter();
+    }
+  }
+
+  private async dispatchAbAction(action: AbLoopAction): Promise<void> {
+    if (!this.supported || this.tabId < 0) return;
+    const res = await sendRuntimeMessage<MediaStatusSnapshot>({
+      type: "VOLPITCH_BG_AB_ACTION",
+      tabId: this.tabId,
+      action,
+    });
+    if (res.ok && res.data) {
+      this.status = res.data;
+      this.renderAbLoop();
+    }
+  }
+
+  private async handleResetAll(): Promise<void> {
+    if (!this.supported || this.tabId < 0) return;
+    const res = await sendRuntimeMessage<{
+      settings: AudioSettings;
+      status: MediaStatusSnapshot;
+    }>({
+      type: "VOLPITCH_BG_RESET_TAB",
+      tabId: this.tabId,
+    });
+    this.settings = res.ok && res.data ? res.data.settings : cloneDefaultSettings();
+    if (res.ok && res.data) {
+      this.status = res.data.status;
+    }
+    this.renderControls();
+    this.drawVuMeter();
+    this.setLiveStatus(this.t("statusResetDone"));
+  }
+
+  private async refreshState(overrideTabId?: number): Promise<void> {
+    const res = await sendRuntimeMessage<TabFullStatePayload>({
+      type: "VOLPITCH_BG_GET_TAB_STATE",
+      tabId: overrideTabId,
+    });
+    if (res.ok && res.data) {
+      this.tabId = res.data.tabId;
+      this.hostname = res.data.hostname;
+      this.supported = res.data.supported;
+      this.rememberSite = res.data.rememberSite;
+      this.settings = res.data.settings;
+      this.status = res.data.status;
+      this.audioTabs = res.data.audioTabs;
+    }
+    this.renderControls();
+    this.renderAudioTabs();
+    this.drawVuMeter();
+  }
+
+  private startPolling(): void {
+    this.pollTimer = window.setInterval(async () => {
+      if (!this.supported || this.tabId < 0) return;
+      const res = await sendRuntimeMessage<MediaStatusSnapshot>({
+        type: "VOLPITCH_BG_POLL_STATUS",
+        tabId: this.tabId,
+      });
+      if (res.ok && res.data) {
+        const mediaChanged =
+          res.data.mediaCount !== this.status.mediaCount ||
+          res.data.corsDegraded !== this.status.corsDegraded;
+        this.status = res.data;
+        if (mediaChanged) {
+          this.renderControls();
+        } else {
+          this.renderAbLoop();
+        }
+        this.drawVuMeter();
+      }
+    }, 120);
+  }
+}
+
+const app = new VolPitchPopupApp();
+void app.init();

@@ -1,0 +1,26 @@
+{
+  "extensionName": {
+    "message": "VolPitch — Volume Booster, Pitch & Speed",
+    "description": "Display name of the extension (<= 45 chars)"
+  },
+  "extensionDescription": {
+    "message": "Boost quiet videos up to 600%, shift song pitch in semitones or cents, adjust speed, EQ & A-B loop — 100% local, zero telemetry.",
+    "description": "Short description of the extension (<= 132 chars for CWS & AMO)"
+  },
+  "cmdOpenPopup": {
+    "message": "Open VolPitch audio workbench",
+    "description": "Shortcut description for opening the popup"
+  },
+  "cmdVolumeUp": {
+    "message": "Boost active tab volume (+25%)",
+    "description": "Shortcut description for raising volume"
+  },
+  "cmdVolumeDown": {
+    "message": "Lower active tab volume (-25%)",
+    "description": "Shortcut description for lowering volume"
+  },
+  "cmdResetAudio": {
+    "message": "Reset active tab volume, pitch, speed & EQ",
+    "description": "Shortcut description for resetting audio"
+  }
+}

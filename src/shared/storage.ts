@@ -1,0 +1,188 @@
+/**
+ * VolPitch Per-Site Memory & Preferences Persistence (`src/shared/storage.ts`).
+ * Uses `storage.local` with strict schema sanitization and prototype-pollution defense.
+ */
+
+import { sanitizeAudioSettings } from "./presets.js";
+import type { AudioSettings, SiteProfile, UiPreferences, VolPitchLanguage } from "./types.js";
+
+export const SITE_PROFILES_STORAGE_KEY = "volpitch_site_profiles_v1";
+export const UI_PREFS_STORAGE_KEY = "volpitch_ui_prefs_v1";
+export const MAX_SAVED_SITES = 250;
+
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+function getStorageLocal(): any {
+  const g = globalThis as Record<string, any>;
+  return g.browser?.storage?.local ?? g.chrome?.storage?.local ?? null;
+}
+
+/**
+ * Extracts a normalized hostname from an http(s) URL (or bare hostname), rejecting
+ * browser-internal schemes (`chrome:`, `about:`, `edge:`, `moz-extension:`, `file:`).
+ */
+export function normalizeHostname(urlOrHost: string | null | undefined): string | null {
+  if (!urlOrHost || typeof urlOrHost !== "string") return null;
+  const trimmed = urlOrHost.trim();
+  if (!trimmed) return null;
+
+  try {
+    const parsed = trimmed.includes("://") ? new URL(trimmed) : new URL(`https://${trimmed}`);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host.length > 253 || FORBIDDEN_KEYS.has(host)) return null;
+    // Reject obvious invalid characters
+    if (!/^[a-z0-9.-]+$|^\[[0-9a-f:]+\]$/.test(host)) return null;
+    return host;
+  } catch {
+    return null;
+  }
+}
+
+export function isSupportedPageUrl(url: string | null | undefined): boolean {
+  if (!url || typeof url !== "string") return false;
+  return /^https?:\/\//i.test(url.trim());
+}
+
+/**
+ * Sanitizes an untrusted site-profile dictionary loaded from storage into a safe null-prototype map.
+ */
+export function parseSiteProfilesMap(raw: unknown): Record<string, SiteProfile> {
+  const clean: Record<string, SiteProfile> = Object.create(null) as Record<string, SiteProfile>;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return clean;
+  }
+
+  const entries: SiteProfile[] = [];
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    const host = normalizeHostname(key);
+    if (!host || !val || typeof val !== "object") continue;
+    const rec = val as Record<string, unknown>;
+    const updatedAt =
+      typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt)
+        ? rec.updatedAt
+        : Date.now();
+    entries.push({
+      hostname: host,
+      settings: sanitizeAudioSettings(rec.settings),
+      updatedAt,
+    });
+  }
+
+  entries.sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const profile of entries.slice(0, MAX_SAVED_SITES)) {
+    clean[profile.hostname] = profile;
+  }
+  return clean;
+}
+
+export function serializeSiteProfilesMap(
+  map: Record<string, SiteProfile>,
+): Record<string, SiteProfile> {
+  const out: Record<string, SiteProfile> = {};
+  const list = Object.values(map)
+    .filter((p) => p && !FORBIDDEN_KEYS.has(p.hostname))
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, MAX_SAVED_SITES);
+  for (const item of list) {
+    out[item.hostname] = {
+      hostname: item.hostname,
+      settings: sanitizeAudioSettings(item.settings),
+      updatedAt: item.updatedAt,
+    };
+  }
+  return out;
+}
+
+export async function loadAllSiteProfiles(): Promise<Record<string, SiteProfile>> {
+  const area = getStorageLocal();
+  if (!area?.get) return Object.create(null) as Record<string, SiteProfile>;
+  try {
+    const res = await area.get(SITE_PROFILES_STORAGE_KEY);
+    return parseSiteProfilesMap(res?.[SITE_PROFILES_STORAGE_KEY]);
+  } catch {
+    return Object.create(null) as Record<string, SiteProfile>;
+  }
+}
+
+export async function getSiteProfile(hostname: string): Promise<SiteProfile | null> {
+  const host = normalizeHostname(hostname);
+  if (!host) return null;
+  const all = await loadAllSiteProfiles();
+  return Object.prototype.hasOwnProperty.call(all, host) ? all[host] ?? null : null;
+}
+
+export async function saveSiteProfile(
+  hostname: string,
+  settings: AudioSettings,
+): Promise<SiteProfile | null> {
+  const host = normalizeHostname(hostname);
+  if (!host) return null;
+  const area = getStorageLocal();
+  const all = await loadAllSiteProfiles();
+  const profile: SiteProfile = {
+    hostname: host,
+    settings: sanitizeAudioSettings(settings),
+    updatedAt: Date.now(),
+  };
+  all[host] = profile;
+  if (area?.set) {
+    await area.set({ [SITE_PROFILES_STORAGE_KEY]: serializeSiteProfilesMap(all) });
+  }
+  return profile;
+}
+
+export async function removeSiteProfile(hostname: string): Promise<void> {
+  const host = normalizeHostname(hostname);
+  if (!host) return;
+  const area = getStorageLocal();
+  const all = await loadAllSiteProfiles();
+  if (Object.prototype.hasOwnProperty.call(all, host)) {
+    delete all[host];
+    if (area?.set) {
+      await area.set({ [SITE_PROFILES_STORAGE_KEY]: serializeSiteProfilesMap(all) });
+    }
+  }
+}
+
+export async function loadUiPreferences(defaultLang: VolPitchLanguage): Promise<UiPreferences> {
+  const fallback: UiPreferences = {
+    language: defaultLang,
+    theme: "auto",
+    eqExpanded: false,
+    abExpanded: false,
+  };
+  const area = getStorageLocal();
+  if (!area?.get) return fallback;
+  try {
+    const res = await area.get(UI_PREFS_STORAGE_KEY);
+    const raw = res?.[UI_PREFS_STORAGE_KEY];
+    if (!raw || typeof raw !== "object") return fallback;
+    const obj = raw as Record<string, unknown>;
+    return {
+      language: obj.language === "zh-CN" || obj.language === "en" ? obj.language : defaultLang,
+      theme:
+        obj.theme === "light" || obj.theme === "dark" || obj.theme === "auto"
+          ? obj.theme
+          : "auto",
+      eqExpanded: Boolean(obj.eqExpanded),
+      abExpanded: Boolean(obj.abExpanded),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function saveUiPreferences(prefs: UiPreferences): Promise<void> {
+  const area = getStorageLocal();
+  if (!area?.set) return;
+  try {
+    await area.set({ [UI_PREFS_STORAGE_KEY]: prefs });
+  } catch {
+    // ignore storage quota errors
+  }
+}

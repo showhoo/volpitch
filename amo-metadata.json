@@ -1,0 +1,58 @@
+{
+  "slug": "volpitch",
+  "categories": {
+    "firefox": [
+      "photos-music-videos",
+      "other"
+    ],
+    "android": [
+      "photos-music-videos",
+      "other"
+    ]
+  },
+  "tags": [
+    "music",
+    "privacy",
+    "dark mode"
+  ],
+  "name": {
+    "en-US": "VolPitch — Volume Booster, Pitch & Speed",
+    "zh-CN": "VolPitch 音扬 — 网页音量放大、升降调与倍速"
+  },
+  "summary": {
+    "en-US": "Video too quiet? Practicing a song in a different key? Boost volume up to 600% with anti-clip protection, shift pitch in semitones or cents, adjust speed, EQ & A-B loop — 100% local, zero telemetry.",
+    "zh-CN": "网页视频声音太小？练歌或扒谱想升降调、慢放复读？最高 600% 音量放大与防爆音限幅、±12 半音与音分微调、0.25×–4× 变速不变调、3 段均衡器与 A-B 循环，全程 100% 本地零联网。"
+  },
+  "homepage": {
+    "en-US": "https://isot.si/volpitch/",
+    "zh-CN": "https://isot.si/zh/volpitch/"
+  },
+  "support_url": {
+    "en-US": "https://github.com/showhoo/volpitch/issues",
+    "zh-CN": "https://github.com/showhoo/volpitch/issues"
+  },
+  "support_email": {
+    "en-US": "hello@isot.si",
+    "zh-CN": "hello@isot.si"
+  },
+  "version": {
+    "license": "MIT",
+    "approval_notes": "Reviewer notes — VolPitch 0.1.0 (volpitch@isot.si).\n\n1. Reproducible Unminified Build From Source:\nAll extension scripts in dist-firefox/ (background.js, popup.js, audio-controller.js) are bundled by esbuild with `minify: false` and `keepNames: true` so every file is 100% human-readable and maps directly to src/. Zero runtime npm dependencies and zero native/Python binaries.\nTo reproduce dist-extension/volpitch-firefox-0.1.0.xpi on Linux/macOS/Windows with Node.js >= 22.0.0:\n  npm ci\n  npm run build\n(Or run `npm run check` to execute strict typecheck, build, unit/AMO/CDP E2E tests, static compliance gate, and deterministic XPI packaging.)\nSee AMO-REVIEWER-NOTES.md and BUILD.md in the source archive.\n\n2. 30-Second Functional Testing:\n• Install the add-on in Firefox 140+ (or Firefox for Android 142+).\n• Play any <video> or <audio> webpage and open VolPitch (toolbar icon or Alt+Shift+A).\n• Watch the live Canvas VU meter, boost Volume up to 300% (toolbar badge updates cleanly), shift Pitch in semitones/cents (4-phase native Web Audio Hann delay-line shifter with zero AudioWorklet CSP issues; 0st/0c engages 0ms dry bypass), adjust Speed (0.25x–4.00x with preservesPitch=true), expand 3-Band EQ & A-B Practice Loop, and click Reset (R / Alt+Shift+0).\n\n3. Air-Gapped Privacy & Minimal Permissions:\n• Kernel-enforced offline CSP: `script-src 'self'; object-src 'self'; connect-src 'self' data: blob:`; declares `data_collection_permissions: { required: [\"none\"] }`. Zero telemetry, zero analytics, zero cloud servers.\n• Zero eval(), zero new Function(), zero innerHTML/outerHTML/insertAdjacentHTML/document.write, zero AudioWorklet/blob Worker loading.\n• CORS Safety Guard avoids silent muting on unverified cross-origin media files by cleanly degrading to native volume/speed + A-B loop with a transparent UI status badge.\n• Permissions: storage (session tab states + optional remembered site settings), tabs (audible tab switcher + focus/mute), activeTab, scripting (strictly on-demand injection; 0-byte idle overhead), http(s)://*/* (audio enhancement on user-chosen websites & auto-restore for remembered sites).",
+    "release_notes": {
+      "en-US": "• Initial public release of VolPitch v0.1.0 (volpitch@isot.si) for Firefox 140+ (Desktop & Android 142+).\n• Up to 600% volume booster with Soft Limiter anti-clip protection and real-time Canvas VU level meter.\n• CSP-proof 4-phase Hann-windowed native Web Audio pitch shifter (-12 to +12 semitones & -50 to +50 cents) with automatic 0ms bit-transparent dry bypass at 0.\n• Pitch-preserving playback speed (0.25x–4.00x), 3-band Biquad EQ (120Hz/1kHz/6kHz), Mono downmix toggle, 5 one-click presets, and A-B Practice Loop studio with ±0.5s nudging.\n• Active Audio Tabs switcher, optional per-site memory, CORS safety guard, 3-state Auto/Light/Dark theme, and EN / zh-CN localization.",
+      "zh-CN": "• VolPitch 音扬 v0.1.0（volpitch@isot.si）首个公开发布版，原生兼容 Firefox 140+（桌面端与 Android 142+）。\n• 0%–600% 网页音量放大，内置防爆音软限幅器与实时 Canvas 电平表。\n• 抗严格站点 CSP 的 4 相位汉宁窗原生 Web Audio 变调器（±12 半音与 ±50 音分微调），归零自动切回 0 ms 无损直通。\n• 0.25×–4.00× 变速不变调、3 段均衡器（120Hz / 1kHz / 6kHz）、单声道混缩、5 组一键音效预设与带 ±0.5s 微调的 A-B 循环练琴复读。\n• 发声标签页一键切换与静音、按站点记住设置、CORS 防静音护盾、三态深浅主题与中英双语瞬切。"
+    },
+    "compatibility": [
+      "firefox",
+      "android"
+    ]
+  },
+  "description": {
+    "en-US": "Video too quiet on your laptop speakers? Practicing a song in a different key or slowing down a tricky guitar riff? Stop juggling separate volume boosters and pitch plugins.\n\nVolPitch brings a 600% volume booster, smooth pitch shifter, speed control, 3-band equalizer, and A-B practice loop together in one fast, clean popup — 100% offline inside your browser, with zero accounts and zero tracking.\n\nWhy Listeners, Students & Musicians Love VolPitch\n• Boost Quiet Videos Up to 600%: Hear soft lectures, podcasts, and movies clearly with a built-in Soft Limiter that prevents harsh speaker clipping and a live VU level meter.\n• Shift Pitch in Semitones or Cents: Raise or lower any track by a full octave (-12 to +12 semitones) for vocal comfort or instrument tuning, plus ±50 cents fine tuning for 432Hz or vintage recordings. Returns to zero-latency passthrough whenever set to 0.\n• Slow Down or Speed Up Without Chipmunk Voices: Adjust playback tempo from 0.25x to 4.00x (plus 1-click 0.5x, 0.75x, 1x, 1.25x, 1.5x, 2x chips) while keeping natural pitch intact.\n• A-B Loop Practice Studio: Set point A and point B in one click, fine-tune boundaries by ±0.5s, jump back to A anytime, and watch your loop count — ideal for guitar, piano, singing, and language shadowing.\n• 3-Band EQ, Mono Mix & 5 Quick Presets: Switch instantly between Flat, Voice/Lecture, Bass Boost, Night Mode, and Practice 0.75x, or dial in Bass (120Hz), Mid (1kHz), Treble (6kHz), and Mono downmix.\n• Active Audio Tabs Bar & Per-Site Memory: Jump to or mute any noisy tab in one click, and optionally remember your settings for your favorite websites.\n• Smart Protection & Zero Idle Overhead: Never silently mutes CORS-protected streams (keeps speed and A-B loop working smoothly), and leaves zero background scripts running on tabs you haven't boosted.\n\n3-Step Guide\n1. Play any video, song, podcast, or online course.\n2. Click the VolPitch toolbar icon (or press Alt+Shift+A) to boost volume, shift key, change speed, or mark an A-B loop.\n3. Press R (or Alt+Shift+0) anytime to reset everything back to normal, or tick \"Remember settings for this site\".\n\nPrivacy & MIT Open Source\n• 100% local processing, zero telemetry, zero external network requests, native Firefox 140+ Desktop & Android 142+ support.\n• Homepage: https://isot.si/volpitch/\n• Privacy Policy: https://isot.si/volpitch/privacy/\n• GitHub: https://github.com/showhoo/volpitch",
+    "zh-CN": "笔记本看网课、电影声音太小听不清？弹吉他、练唱歌想给伴奏降两个半音、放慢 0.75 倍速反复听副歌？不用再装一堆互相冲突的音量插件和变调工具。\n\nVolPitch 音扬把「600% 音量放大」「实时升降调」「变速不变调」「3 段均衡器」和「A-B 循环复读」装进一个清爽的本地工作台里——不用注册登录、没有付费墙、全程断网运行，桌面与手机端 Firefox 都能流畅使用。\n\n为什么听歌、看课、练琴都更顺手\n• 最高 600% 音量放大 + 护耳防爆音：轻松听清音量偏小的网课、播客和老电影，自带实时电平表与软限幅器，调高音量也不破音刺耳。\n• ±12 半音升降调 + ±50 音分微调：一键升降半音或整八度，练歌找合适音域、乐器对照扒谱超方便，还支持 432Hz 或老录音微偏音校准；归零时自动无损直通（0 毫秒延迟）。\n• 0.25×–4.00× 变速不变调：支持 0.5× / 0.75× / 1× / 1.25× / 1.5× / 2× 快捷档位与细调，倍速刷课或慢速练琴都能保持自然原声，不出现花栗鼠变声。\n• A-B 循环复读练琴室：一键标定 A 点和 B 点、±0.5 秒精准微调、一键跳回 A 点并实时统计循环次数，吉他扒谱、练唱副歌、外语影子跟读一气呵成。\n• 3 段均衡器 + 单声道混缩 + 5 组一键预设：内置原声、人声网课、重低音、夜间护耳、练琴 0.75× 预设，也支持手动细调低/中/高频及单声道混缩。\n• 发声标签页一览与按站点记忆：随时查看所有正在出声的标签页，一键跳转或静音；勾选「记住当前站点」后下次打开自动恢复你的专属音效。\n• 零闲置开销 + 防误静音护盾：平时浏览普通网页零后台脚本驻留；遇到受跨域保护的外链音频时不会误把声音变静音，自动保持倍速与 A-B 循环可用并给出清晰提示。\n\n三步上手\n1. 在浏览器里播放任意视频、音乐、播客或网课。\n2. 点击 VolPitch 图标（或按 Alt+Shift+A），拖动音量、调整半音/倍速或标记 A-B 循环。\n3. 随时按 R（或 Alt+Shift+0）一键还原原声，也可以勾选「记住当前站点」自动保存。\n\n隐私与免费开源（MIT 协议）\n• 100% 本地实时处理，扩展页底层禁联网，零统计、零遥测，完整支持 Firefox 140+ 桌面端与 Android 142+。\n• 产品主页：https://isot.si/zh/volpitch/\n• 隐私政策：https://isot.si/zh/volpitch/privacy/\n• GitHub 仓库：https://github.com/showhoo/volpitch"
+  },
+  "privacy_policy": {
+    "en-US": "VolPitch operates 100% locally on your device. All volume boosting, pitch shifting, equalization, playback speed adjustment, and A-B looping happen strictly in real-time local memory — audio is never recorded or transmitted. Optional per-site presets (only for sites where you check 'Remember settings for this site') and UI preferences stay solely in local browser storage. Outbound network calls from extension pages are blocked by Content Security Policy (connect-src 'self' data: blob:) with zero telemetry or analytics. Full policy: https://isot.si/volpitch/privacy/",
+    "zh-CN": "VolPitch 音扬 100% 在你的本地设备上运行。所有音量放大、升降调、均衡器、倍速与 A-B 循环均仅在本地内存中实时处理，绝不录制或上传音频。仅当你主动勾选「记住当前站点」时，对应域名的音效偏好才保存于本地浏览器存储中。扩展页面通过严格离线 CSP（connect-src 'self' data: blob:）阻断一切对外联网，零遥测、零统计。完整隐私政策：https://isot.si/zh/volpitch/privacy/"
+  }
+}
