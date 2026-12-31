@@ -906,6 +906,8 @@ class VolPitchPopupApp {
         this.renderAbLoop();
       }
       this.drawVuMeter();
+    } else if (!res.ok && this.tabId === targetTabId && document.visibilityState !== "hidden") {
+      await this.refreshState(targetTabId);
     }
   }
 
@@ -920,6 +922,8 @@ class VolPitchPopupApp {
     if (res.ok && res.data && this.tabId === targetTabId) {
       this.status = res.data;
       this.renderAbLoop();
+    } else if (!res.ok && this.tabId === targetTabId && document.visibilityState !== "hidden") {
+      await this.refreshState(targetTabId);
     }
   }
 
