@@ -753,3 +753,160 @@ test("Pair-4 audit regression: CORS shield disables DSP-only presets, Active Aud
     g.browser = prevBrowser;
   }
 });
+
+// ============================================================================
+// Round 3 Hardening: SW Cold-Start Live-Controller Fallback, Stale AB Reconcile & Popup Seq Guards
+// ============================================================================
+
+test("Round 3 SW cold-start: recovers 300%/+3st/1.5x + A-B loop from live content controller when storage.session is empty, handles volume-up (+25% -> 325%) and reset-audio cleanly, and reconciles stale abLoop after reload", async () => {
+  const env = installMockExtensionEnv([
+    { id: 301, url: "https://video.example.com/watch?v=r3", title: "Live Track", active: true, audible: true },
+  ]);
+  try {
+    env.injectedTabs.add(301);
+
+    let liveSettings: AudioSettings = {
+      ...cloneDefaultSettings(),
+      volume: 300,
+      semitones: 3,
+      speed: 1.5,
+      presetId: "custom",
+    };
+    let liveAbLoop: { aTime: number | null; bTime: number | null; enabled: boolean; loopCount: number } = {
+      aTime: 2,
+      bTime: 6,
+      enabled: true,
+      loopCount: 1,
+    };
+
+    env.onSendMessage = async (_tabId, message) => {
+      if (message.type === "VOLPITCH_PING") {
+        return {
+          ok: true,
+          data: {
+            alive: true,
+            status: makeStatus({ abLoop: { ...liveAbLoop }, pitchActive: liveSettings.semitones !== 0 }),
+            settings: structuredClone(liveSettings),
+          },
+        };
+      }
+      if (message.type === "VOLPITCH_APPLY_SETTINGS") {
+        liveSettings = structuredClone(message.settings);
+        return {
+          ok: true,
+          data: makeStatus({ abLoop: { ...liveAbLoop }, pitchActive: liveSettings.semitones !== 0 }),
+        };
+      }
+      if (message.type === "VOLPITCH_RESET") {
+        liveSettings = cloneDefaultSettings();
+        liveAbLoop = createEmptyAbLoop();
+        return {
+          ok: true,
+          data: makeStatus({ abLoop: createEmptyAbLoop(), attachedCount: 0, audioContextState: "uninitialized" }),
+        };
+      }
+      return { ok: true, data: makeStatus({ abLoop: { ...liveAbLoop } }) };
+    };
+
+    // 1. storage.session is completely empty (e.g. cold SW restart after session store loss),
+    //    yet content controller holds 300% / +3st / 1.5x + A-B loop!
+    const recovered = await handleGetTabState(301);
+    assert.equal(recovered.settings.volume, 300, "Must recover 300% from live controller instead of resetting to 100%");
+    assert.equal(recovered.settings.semitones, 3);
+    assert.equal(recovered.settings.speed, 1.5);
+    assert.equal(recovered.status.abLoop.enabled, true);
+    assert.equal(env.badgeTextByTab.get(301), "AB");
+
+    // 2. Simulate another cold SW start with empty storage.session, then fire volume-up shortcut -> 300% + 25% = 325%!
+    delete env.sessionStore["volpitch_tab_states_v1"];
+    await handleCommand("volume-up");
+    assert.equal(liveSettings.volume, 325, "volume-up after cold SW start must increment 300% -> 325%, never 125%");
+    assert.equal(liveSettings.semitones, 3);
+    assert.equal(liveSettings.speed, 1.5);
+    assert.equal(env.badgeTextByTab.get(301), "AB");
+
+    // 3. Simulate tab reload where storage.session still had stale abLoop.enabled=true,
+    //    while fresh content script returns empty abLoop -> handleGetTabState must reconcile storage.session & audioTabs!
+    liveAbLoop = createEmptyAbLoop();
+    const afterReload = await handleGetTabState(301);
+    assert.equal(afterReload.status.abLoop.enabled, false);
+    assert.equal(env.badgeTextByTab.get(301), "+3st");
+    const persisted = env.sessionStore["volpitch_tab_states_v1"] as Record<string, any>;
+    assert.equal(persisted?.["301"]?.abLoop?.enabled, false, "Stale abLoop must be reconciled in storage.session");
+    assert.equal(
+      afterReload.audioTabs.find((t) => t.tabId === 301)?.badgeText,
+      "+3st",
+      "Active Audio Tabs pill must reflect reconciled +3st badge instead of stale AB",
+    );
+
+    // 4. Fire reset-audio shortcut -> cleanly resets to 100% / 0st / 1.0x and clears badge & storage
+    await handleCommand("reset-audio");
+    assert.equal(liveSettings.volume, 100);
+    assert.equal(liveSettings.semitones, 0);
+    assert.equal(liveSettings.speed, 1.0);
+    assert.equal(env.badgeTextByTab.get(301), "");
+  } finally {
+    env.restore();
+  }
+});
+
+test("Round 3 UI race guard: popup.ts guards handleResetAll, pushSettingsNow, refreshState, and Remember Site with monotonic sequence counters", () => {
+  const popupSrc = fs.readFileSync(path.join(process.cwd(), "src", "ui", "popup.ts"), "utf8");
+  assert.match(popupSrc, /private settingsSeq = 0;/);
+  assert.match(popupSrc, /private refreshSeq = 0;/);
+  assert.match(popupSrc, /private rememberSeq = 0;/);
+  assert.match(
+    popupSrc,
+    /VOLPITCH_BG_RESET_TAB[\s\S]*?if \(this\.tabId !== targetTabId \|\| seq !== this\.settingsSeq\) return;/,
+    "handleResetAll must drop stale reset response when user clicked a newer preset/volume control",
+  );
+  assert.match(
+    popupSrc,
+    /VOLPITCH_BG_GET_TAB_STATE[\s\S]*?if \(reqSeq !== this\.refreshSeq\) return;/,
+    "refreshState must drop stale tab-switch responses",
+  );
+});
+
+test("Round 3 FIFO ordering: VOLPITCH_BG_RESET_TAB enqueues synchronously before tabs.get so rapid Reset -> Bass (130%) never inverts to 100%", async () => {
+  const env = installMockExtensionEnv([
+    { id: 302, url: "https://audio.example.com/mix", title: "Mix", active: true, audible: true },
+  ]);
+  try {
+    env.injectedTabs.add(302);
+    const opsOrder: string[] = [];
+    let currentSettings = cloneDefaultSettings();
+
+    env.onSendMessage = async (_tabId, message) => {
+      if (message.type === "VOLPITCH_PING") return { ok: true };
+      if (message.type === "VOLPITCH_RESET") {
+        opsOrder.push("reset");
+        currentSettings = cloneDefaultSettings();
+        return { ok: true, data: makeStatus() };
+      }
+      if (message.type === "VOLPITCH_APPLY_SETTINGS") {
+        opsOrder.push(`apply:${message.settings.volume}`);
+        currentSettings = structuredClone(message.settings);
+        return { ok: true, data: makeStatus() };
+      }
+      return { ok: true, data: makeStatus() };
+    };
+
+    // Fire Reset and Bass (130%) back-to-back with 0ms gap (same tick!)
+    const pReset = handleBgRuntimeMessage({ type: "VOLPITCH_BG_RESET_TAB", tabId: 302 });
+    const pBass = handleBgRuntimeMessage({
+      type: "VOLPITCH_BG_UPDATE_SETTINGS",
+      tabId: 302,
+      settings: { ...cloneDefaultSettings(), volume: 130, eq: { bass: 7, mid: 0, treble: 1 }, presetId: "bass" },
+    });
+    const [rReset, rBass] = await Promise.all([pReset, pBass]);
+    assert.equal(rReset.ok, true);
+    assert.equal(rBass.ok, true);
+    assert.deepEqual(opsOrder, ["reset", "apply:130"], "Reset must execute strictly before subsequent Bass preset");
+    assert.equal(currentSettings.volume, 130);
+    assert.equal(env.badgeTextByTab.get(302), "130%");
+    const persisted = env.sessionStore["volpitch_tab_states_v1"] as Record<string, any>;
+    assert.equal(persisted?.["302"]?.settings?.volume, 130);
+  } finally {
+    env.restore();
+  }
+});

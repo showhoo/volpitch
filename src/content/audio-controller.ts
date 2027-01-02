@@ -1064,7 +1064,14 @@ export class VolPitchTabController {
       try {
         switch (message.type) {
           case "VOLPITCH_PING":
-            sendResponse({ ok: true, data: { alive: true, status: this.getStatus() } });
+            sendResponse({
+              ok: true,
+              data: {
+                alive: true,
+                status: this.getStatus(),
+                settings: { ...this.settings, eq: { ...this.settings.eq } },
+              },
+            });
             return false;
 
           case "VOLPITCH_APPLY_SETTINGS":

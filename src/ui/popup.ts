@@ -96,6 +96,9 @@ class VolPitchPopupApp {
   private pollInFlight = false;
   private pushDebounceTimer: number | null = null;
   private statusClearTimer: number | null = null;
+  private settingsSeq = 0;
+  private refreshSeq = 0;
+  private rememberSeq = 0;
 
   // Cached DOM references
   private readonly brandTitle = byId<HTMLSpanElement>("brand-title");
@@ -371,18 +374,24 @@ class VolPitchPopupApp {
     this.chkRememberSite.addEventListener("change", async () => {
       if (!this.hostname || this.tabId < 0) return;
       const remember = this.chkRememberSite.checked;
+      const targetTabId = this.tabId;
+      const targetHost = this.hostname;
+      const seq = ++this.rememberSeq;
       this.rememberSite = remember;
       await this.flushPendingSettings();
+      if (seq !== this.rememberSeq || this.tabId !== targetTabId) return;
       await sendRuntimeMessage({
         type: "VOLPITCH_BG_SET_SITE_REMEMBER",
-        tabId: this.tabId,
-        hostname: this.hostname,
+        tabId: targetTabId,
+        hostname: targetHost,
         remember,
         settings: this.settings,
       });
-      this.setLiveStatus(
-        `${remember ? this.t("statusSavedSite") : this.t("statusForgotSite")} ${this.hostname}`,
-      );
+      if (seq === this.rememberSeq && this.tabId === targetTabId) {
+        this.setLiveStatus(
+          `${remember ? this.t("statusSavedSite") : this.t("statusForgotSite")} ${targetHost}`,
+        );
+      }
     });
 
     // Global keyboard shortcuts inside popup: R = reset all, ArrowUp/ArrowDown when not focused on slider = ±10% volume
@@ -877,6 +886,7 @@ class VolPitchPopupApp {
   }
 
   private updateSettings(patch: Partial<AudioSettings>, immediate: boolean): void {
+    this.settingsSeq += 1;
     this.settings = {
       ...this.settings,
       ...patch,
@@ -904,6 +914,7 @@ class VolPitchPopupApp {
   private async pushSettingsNow(): Promise<void> {
     if (!this.supported || this.hostPermissionMissing || this.tabId < 0) return;
     const targetTabId = this.tabId;
+    const seq = this.settingsSeq;
     const payloadSettings: AudioSettings = {
       ...this.settings,
       eq: { ...this.settings.eq },
@@ -916,7 +927,7 @@ class VolPitchPopupApp {
       tabId: targetTabId,
       settings: payloadSettings,
     });
-    if (res.ok && res.data && this.tabId === targetTabId) {
+    if (res.ok && res.data && this.tabId === targetTabId && seq === this.settingsSeq) {
       const statusFlagsChanged =
         res.data.status.mediaCount !== this.status.mediaCount ||
         res.data.status.corsDegraded !== this.status.corsDegraded ||
@@ -928,7 +939,7 @@ class VolPitchPopupApp {
         this.renderAbLoop();
       }
       this.drawVuMeter();
-    } else if (!res.ok && this.tabId === targetTabId && document.visibilityState !== "hidden") {
+    } else if (!res.ok && this.tabId === targetTabId && seq === this.settingsSeq && document.visibilityState !== "hidden") {
       await this.refreshState(targetTabId);
     }
   }
@@ -956,6 +967,7 @@ class VolPitchPopupApp {
       this.pushDebounceTimer = null;
     }
     const targetTabId = this.tabId;
+    const seq = ++this.settingsSeq;
     const res = await sendRuntimeMessage<{
       settings: AudioSettings;
       status: MediaStatusSnapshot;
@@ -963,7 +975,7 @@ class VolPitchPopupApp {
       type: "VOLPITCH_BG_RESET_TAB",
       tabId: targetTabId,
     });
-    if (this.tabId !== targetTabId) return;
+    if (this.tabId !== targetTabId || seq !== this.settingsSeq) return;
     this.settings = res.ok && res.data ? res.data.settings : cloneDefaultSettings();
     if (res.ok && res.data) {
       this.status = res.data.status;
@@ -978,18 +990,28 @@ class VolPitchPopupApp {
       window.clearTimeout(this.pushDebounceTimer);
       this.pushDebounceTimer = null;
     }
+    const reqSeq = ++this.refreshSeq;
+    if (overrideTabId !== undefined && overrideTabId !== this.tabId) {
+      this.settingsSeq += 1;
+    }
+    const settingsSeqBefore = this.settingsSeq;
     const res = await sendRuntimeMessage<TabFullStatePayload>({
       type: "VOLPITCH_BG_GET_TAB_STATE",
       tabId: overrideTabId,
     });
+    if (reqSeq !== this.refreshSeq) return;
     if (res.ok && res.data) {
+      const sameTabMutatedInFlight =
+        res.data.tabId === this.tabId && this.settingsSeq !== settingsSeqBefore;
       this.tabId = res.data.tabId;
       this.hostname = res.data.hostname;
       this.supported = res.data.supported;
       this.hostPermissionMissing = Boolean(res.data.hostPermissionMissing);
       this.rememberSite = res.data.rememberSite;
-      this.settings = res.data.settings;
-      this.status = res.data.status;
+      if (!sameTabMutatedInFlight) {
+        this.settings = res.data.settings;
+        this.status = res.data.status;
+      }
       this.audioTabs = res.data.audioTabs;
     }
     this.renderControls();

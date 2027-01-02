@@ -202,6 +202,23 @@ async function sendMessageToTab<T = unknown>(
   }
 }
 
+interface ControllerPingPayload {
+  alive?: boolean;
+  status?: MediaStatusSnapshot;
+  settings?: AudioSettings;
+}
+
+async function probeLiveController(
+  tabId: number,
+): Promise<{ settings: AudioSettings; status: MediaStatusSnapshot } | null> {
+  const ping = await sendMessageToTab<ControllerPingPayload>(tabId, { type: "VOLPITCH_PING" });
+  if (!ping?.ok || !ping.data?.settings) return null;
+  const liveSettings = sanitizeAudioSettings(ping.data.settings);
+  const liveStatus = ping.data.status ?? emptyStatus();
+  if (isDefaultAudioSettings(liveSettings, liveStatus.abLoop)) return null;
+  return { settings: liveSettings, status: liveStatus };
+}
+
 async function ensureControllerInjected(tabId: number): Promise<boolean> {
   const ping = await sendMessageToTab(tabId, { type: "VOLPITCH_PING" });
   if (ping?.ok) return true;
@@ -379,8 +396,11 @@ async function resetTabAudio(tabId: number, tabUrl?: string): Promise<MediaStatu
   return status;
 }
 
-function enqueueResetTabAudio(tabId: number, tabUrl?: string): Promise<MediaStatusSnapshot> {
-  return tabMutationQueue.enqueue(tabId, () => resetTabAudio(tabId, tabUrl));
+function enqueueResetTabAudio(tabId: number): Promise<MediaStatusSnapshot> {
+  return tabMutationQueue.enqueue(tabId, async () => {
+    const tab = await getTabByIdOrActive(tabId);
+    return resetTabAudio(tabId, tab?.url);
+  });
 }
 
 export interface PollStatusRecoverDeps {
@@ -528,31 +548,48 @@ export async function handleGetTabState(requestedTabId?: number): Promise<TabFul
     let status = emptyStatus();
 
     if (supported && !hostPermissionMissing) {
-      const injected = await ensureControllerInjected(tabId);
-      if (injected) {
-        if (!isDefaultAudioSettings(settings, stored?.abLoop)) {
-          const applied = await sendMessageToTab<MediaStatusSnapshot>(tabId, {
-            type: "VOLPITCH_APPLY_SETTINGS",
-            settings,
-          });
-          if (applied?.ok) {
-            if (applied.data) status = applied.data;
-            if (!stored) {
-              await setTabStoredEntry(tabId, settings, status.abLoop, hostname);
+      let liveRecovered = false;
+      if (!stored) {
+        const live = await probeLiveController(tabId);
+        if (live) {
+          settings = live.settings;
+          status = live.status;
+          liveRecovered = true;
+          await setTabStoredEntry(tabId, settings, status.abLoop, hostname);
+        }
+      }
+
+      if (!liveRecovered) {
+        const injected = await ensureControllerInjected(tabId);
+        if (injected) {
+          if (!isDefaultAudioSettings(settings, stored?.abLoop)) {
+            const applied = await sendMessageToTab<MediaStatusSnapshot>(tabId, {
+              type: "VOLPITCH_APPLY_SETTINGS",
+              settings,
+            });
+            if (applied?.ok) {
+              if (applied.data) status = applied.data;
+              const abChanged =
+                Boolean(stored?.abLoop?.enabled) !== Boolean(status.abLoop.enabled) ||
+                stored?.abLoop?.aTime !== status.abLoop.aTime ||
+                stored?.abLoop?.bTime !== status.abLoop.bTime;
+              if (!stored || abChanged) {
+                await setTabStoredEntry(tabId, settings, status.abLoop, hostname);
+              }
+            } else {
+              settings = cloneDefaultSettings();
+              await deleteTabStoredEntry(tabId);
             }
           } else {
-            settings = cloneDefaultSettings();
-            await deleteTabStoredEntry(tabId);
+            const polled = await sendMessageToTab<MediaStatusSnapshot>(tabId, {
+              type: "VOLPITCH_GET_STATUS",
+            });
+            if (polled?.ok && polled.data) status = polled.data;
           }
         } else {
-          const polled = await sendMessageToTab<MediaStatusSnapshot>(tabId, {
-            type: "VOLPITCH_GET_STATUS",
-          });
-          if (polled?.ok && polled.data) status = polled.data;
+          settings = cloneDefaultSettings();
+          await deleteTabStoredEntry(tabId);
         }
-      } else {
-        settings = cloneDefaultSettings();
-        await deleteTabStoredEntry(tabId);
       }
     } else {
       settings = cloneDefaultSettings();
@@ -657,9 +694,10 @@ export async function handleCommand(command: string): Promise<void> {
 
     if (command === "volume-up" || command === "volume-down") {
       const stored = await getTabStoredEntry(tabId);
+      const live = stored ? null : await probeLiveController(tabId);
       const host = normalizeHostname(tab.url);
       const profile = host ? await getSiteProfile(host) : null;
-      const base = stored?.settings ?? profile?.settings ?? cloneDefaultSettings();
+      const base = stored?.settings ?? live?.settings ?? profile?.settings ?? cloneDefaultSettings();
       const delta = command === "volume-up" ? 25 : -25;
       const nextVolume = clampVolume(base.volume + delta);
       const nextSettings: AudioSettings = {
@@ -713,8 +751,7 @@ export async function handleBgRuntimeMessage(message: RuntimeMessage): Promise<R
       if (!isValidTabId(message.tabId)) {
         return { ok: false, error: "Invalid tabId" };
       }
-      const tab = await getTabByIdOrActive(message.tabId);
-      const status = await enqueueResetTabAudio(message.tabId, tab?.url);
+      const status = await enqueueResetTabAudio(message.tabId);
       return {
         ok: true,
         data: { settings: cloneDefaultSettings(), status },
