@@ -91,9 +91,11 @@ const firefoxManifest = {
   },
 };
 
+const chromiumExcludedPerms = new Set(["activeTab"]);
 const chromiumManifest = {
   ...structuredClone(baseManifest),
   minimum_chrome_version: "120",
+  permissions: baseManifest.permissions.filter((p) => !chromiumExcludedPerms.has(p)),
   background: {
     service_worker: "background.js",
     type: "module",
@@ -257,6 +259,9 @@ function auditTargetBuild(targetDir, flavor) {
     }
     if (manifest.browser_specific_settings) {
       errors.push("[chromium] Firefox keys must be stripped");
+    }
+    if (manifest.permissions?.includes("activeTab")) {
+      errors.push("[chromium] activeTab permission must be stripped (redundant with host_permissions)");
     }
   }
 

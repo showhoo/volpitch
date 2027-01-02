@@ -27,7 +27,11 @@ export function requestHostPermissionsSync(): Promise<boolean> {
   if (!api?.request) {
     return Promise.resolve(true);
   }
-  return Promise.resolve(api.request({ origins: HOST_ORIGINS })).then(Boolean);
+  try {
+    return Promise.resolve(api.request({ origins: HOST_ORIGINS })).then(Boolean, () => false);
+  } catch {
+    return Promise.resolve(false);
+  }
 }
 
 export function detectDefaultLanguage(): VolPitchLanguage {

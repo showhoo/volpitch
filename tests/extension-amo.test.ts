@@ -122,7 +122,9 @@ test("Chromium MV3 manifest meets Chrome Web Store requirements without Firefox 
     type: "module",
   });
   assert.equal(manifest.browser_specific_settings, undefined);
-  assert.deepEqual(manifest.permissions, ["storage", "tabs", "activeTab", "scripting"]);
+  assert.deepEqual(manifest.permissions, ["storage", "tabs", "scripting"]);
+  assert.equal(manifest.permissions.includes("activeTab"), false);
+  assert.deepEqual(manifest.host_permissions, ["http://*/*", "https://*/*"]);
   assert.equal(Object.keys(manifest.commands || {}).length, 4);
   assert.equal(
     manifest.content_security_policy?.extension_pages,
