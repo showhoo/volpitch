@@ -572,3 +572,42 @@ test("Round 4 pitch-shifter: FourPhasePitchShifter enforces clamping invariant o
     env.restore();
   }
 });
+
+test("Round 2 audit regression: switching a CORS-degraded muted/attenuated element to same-origin restores native volume/muted so Web Audio is never silenced", () => {
+  let currentUrl = "https://cdn.third-party.example/ad.mp3";
+  const media = createFakeMediaElement({
+    src: currentUrl,
+    crossOrigin: null,
+    volume: 0.9,
+    muted: false,
+    paused: false,
+  });
+  media.getAttribute = (name: string) => (name === "src" ? currentUrl : null);
+  const env = installFakeBrowserEnv([media], "https://app.example");
+
+  try {
+    const ctrl = new VolPitchTabController();
+
+    // 1. User mutes / drops volume to 0% while playing cross-origin audio -> native fallback mutes element
+    const whileCors = ctrl.applySettings({ ...cloneDefaultSettings(), volume: 0, muted: true });
+    assert.equal(whileCors.corsDegraded, true);
+    assert.equal(media.muted, true);
+    assert.equal(media.volume, 0);
+
+    // 2. SPA switches element src to a same-origin track & user boosts to 200% unmuted
+    currentUrl = "https://app.example/lesson.wav";
+    media.src = currentUrl;
+    media.currentSrc = currentUrl;
+    media.dispatch("loadedmetadata");
+
+    const afterSwap = ctrl.applySettings({ ...cloneDefaultSettings(), volume: 200, muted: false });
+    assert.equal(afterSwap.corsDegraded, false);
+    assert.equal(afterSwap.attachedCount, 1);
+    assert.equal(media.muted, false, "Native muted flag from prior CORS fallback MUST be restored");
+    assert.equal(media.volume, 0.9, "Native volume from prior CORS fallback MUST be restored (no silence or double attenuation)");
+
+    ctrl.dispose();
+  } finally {
+    env.restore();
+  }
+});

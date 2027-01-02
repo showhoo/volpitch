@@ -97,6 +97,10 @@ export class VolPitchTabController {
   private readonly corsSafeSet = new WeakSet<HTMLMediaElement>();
   private readonly corsDegradedSet = new WeakSet<HTMLMediaElement>();
   private readonly corsFallbackTouched = new WeakSet<HTMLMediaElement>();
+  private readonly corsFallbackOriginals = new WeakMap<
+    HTMLMediaElement,
+    { volume: number; muted: boolean }
+  >();
   private readonly rateRetryCounts = new WeakMap<
     HTMLMediaElement,
     { count: number; windowStart: number }
@@ -302,6 +306,7 @@ export class VolPitchTabController {
         this.corsSafeSet.delete(el);
         this.corsDegradedSet.delete(el);
         this.corsFallbackTouched.delete(el);
+        this.corsFallbackOriginals.delete(el);
         this.trackedElements.delete(el);
       }
     }
@@ -457,6 +462,7 @@ export class VolPitchTabController {
     if (decision.kind === "no-source") {
       this.corsSafeSet.delete(el);
       this.corsDegradedSet.delete(el);
+      this.restoreNativeFallbackVolume(el);
       return;
     }
 
@@ -472,6 +478,7 @@ export class VolPitchTabController {
 
     this.corsDegradedSet.delete(el);
     this.corsSafeSet.add(el);
+    this.restoreNativeFallbackVolume(el);
 
     // Lazy Zero-Hijack: stay completely untouched until user engages a Web Audio DSP control!
     if (!shouldAttachWebAudio) {
@@ -500,12 +507,31 @@ export class VolPitchTabController {
   private applyNativeFallbackVolume(el: HTMLMediaElement): void {
     if (!this.corsDegradedSet.has(el)) return;
     try {
+      if (!this.corsFallbackOriginals.has(el)) {
+        this.corsFallbackOriginals.set(el, {
+          volume: Number.isFinite(el.volume) ? Math.min(1, Math.max(0, el.volume)) : 1,
+          muted: Boolean(el.muted),
+        });
+      }
       this.corsFallbackTouched.add(el);
       el.muted = this.settings.muted || this.settings.volume === 0;
       el.volume = Math.min(1, Math.max(0, this.settings.volume / 100));
     } catch {
       // ignore read-only media errors
     }
+  }
+
+  private restoreNativeFallbackVolume(el: HTMLMediaElement): void {
+    if (!this.corsFallbackTouched.has(el)) return;
+    const orig = this.corsFallbackOriginals.get(el);
+    try {
+      el.muted = orig ? orig.muted : false;
+      el.volume = orig ? orig.volume : 1;
+    } catch {
+      // ignore read-only media errors
+    }
+    this.corsFallbackTouched.delete(el);
+    this.corsFallbackOriginals.delete(el);
   }
 
   private applyPlaybackSpeedToElement(el: HTMLMediaElement): void {
@@ -860,6 +886,7 @@ export class VolPitchTabController {
     this.syncGraphToSettings();
     for (const el of this.trackedElements) {
       this.corsFallbackTouched.delete(el);
+      this.corsFallbackOriginals.delete(el);
     }
     return this.getStatus();
   }
