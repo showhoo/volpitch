@@ -8,7 +8,7 @@
 
 **VolPitch (音扬)**(`volpitch@isot.si`)은 **Firefox 140.0+**(데스크톱 및 Android `142.0+`)와 **Chrome / Edge 120+**용 100% 로컬·제로 텔레메트리 Manifest V3 오디오 워크벤치 확장 프로그램입니다.
 
-<p align="center"><a href="https://isot.si/volpitch/">홈페이지</a> · <a href="BUILD.md">AMO 빌드 가이드</a> · <a href="CHROMEWEBSTORE.md">Chrome 웹 스토어 명세</a> · <a href="LICENSE">라이선스</a></p>
+<p align="center"><b><a href="https://microsoftedge.microsoft.com/addons/detail/jollfkijokhhnfajphpcgcllkpcbjnnd">Microsoft Edge에 설치</a></b> · <a href="https://isot.si/volpitch/">홈페이지</a> · <a href="BUILD.md">AMO 빌드 가이드</a> · <a href="CHROMEWEBSTORE.md">Chrome 웹 스토어 명세</a> · <a href="LICENSE">라이선스</a></p>
 
 ---
 

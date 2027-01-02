@@ -8,7 +8,7 @@
 
 **VolPitch (音扬)** (`volpitch@isot.si`) ist eine 100 % lokale Manifest-V3-Audio-Workbench für **Firefox 140.0+** (Desktop & Android `142.0+`) sowie **Chrome / Edge 120+** — komplett offline, ohne Konto und ohne Hintergrund-Overhead auf inaktiven Tabs.
 
-<p align="center"><a href="https://isot.si/volpitch/">Startseite</a> · <a href="BUILD.md">AMO-Build-Anleitung</a> · <a href="CHROMEWEBSTORE.md">Chrome-Web-Store-Spezifikation</a> · <a href="LICENSE">Lizenz</a></p>
+<p align="center"><b><a href="https://microsoftedge.microsoft.com/addons/detail/jollfkijokhhnfajphpcgcllkpcbjnnd">Für Microsoft Edge installieren</a></b> · <a href="https://isot.si/volpitch/">Startseite</a> · <a href="BUILD.md">AMO-Build-Anleitung</a> · <a href="CHROMEWEBSTORE.md">Chrome-Web-Store-Spezifikation</a> · <a href="LICENSE">Lizenz</a></p>
 
 ---
 

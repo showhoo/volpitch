@@ -8,7 +8,7 @@
 
 **VolPitch (音扬)** (`volpitch@isot.si`) es una mesa de trabajo de audio Manifest V3 100 % local y sin telemetría para **Firefox 140.0+** (Escritorio y Android `142.0+`) y **Chrome / Edge 120+**, con motor Web Audio nativo a prueba de políticas CSP estrictas.
 
-<p align="center"><a href="https://isot.si/volpitch/">Página principal</a> · <a href="BUILD.md">Guía de compilación AMO</a> · <a href="CHROMEWEBSTORE.md">Ficha Chrome Web Store</a> · <a href="LICENSE">Licencia</a></p>
+<p align="center"><b><a href="https://microsoftedge.microsoft.com/addons/detail/jollfkijokhhnfajphpcgcllkpcbjnnd">Instalar en Microsoft Edge</a></b> · <a href="https://isot.si/volpitch/">Página principal</a> · <a href="BUILD.md">Guía de compilación AMO</a> · <a href="CHROMEWEBSTORE.md">Ficha Chrome Web Store</a> · <a href="LICENSE">Licencia</a></p>
 
 ---
 

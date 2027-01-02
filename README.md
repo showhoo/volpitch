@@ -8,7 +8,7 @@
 
 **VolPitch (音扬)** puts a **600% volume booster** (with anti-clip protection), **real-time pitch shifter (±12 semitones & ±50 cents)**, **natural-voice speed control (0.25×–4×)**, **3-band EQ**, and **A–B practice loop** into one fast, clean popup — zero ads, zero accounts, zero tracking, working on **Firefox 140+** (Desktop & Android 142+) and **Chrome / Edge 120+**.
 
-<p align="center"><a href="https://isot.si/volpitch/">Product Page</a> · <a href="https://isot.si/volpitch/privacy/">Privacy Policy</a> · <a href="BUILD.md">AMO Build Guide</a> · <a href="CHROMEWEBSTORE.md">Chrome Web Store Spec</a> · <a href="LICENSE">MIT License</a></p>
+<p align="center"><b><a href="https://microsoftedge.microsoft.com/addons/detail/jollfkijokhhnfajphpcgcllkpcbjnnd">Install on Microsoft Edge</a></b> · <a href="https://isot.si/volpitch/">Product Page</a> · <a href="https://isot.si/volpitch/privacy/">Privacy Policy</a> · <a href="BUILD.md">AMO Build Guide</a> · <a href="CHROMEWEBSTORE.md">Chrome Web Store Spec</a> · <a href="LICENSE">MIT License</a></p>
 
 ---
 
@@ -64,7 +64,8 @@ npm run check
 ```
 
 - **Firefox 140+**: `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → `dist-firefox/manifest.json`
-- **Chrome / Edge 120+**: `chrome://extensions` → **Developer mode** → **Load unpacked** → `dist-chromium/`
+- **Microsoft Edge (1-Click Store Install)**: [Install from Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/jollfkijokhhnfajphpcgcllkpcbjnnd)
+- **Chrome / Edge 120+ (Load Unpacked)**: `chrome://extensions` → **Developer mode** → **Load unpacked** → `dist-chromium/`
 
 <details>
 <summary><b>Technical Architecture, DSP & AMO Compliance (for Developers & Reviewers)</b></summary>

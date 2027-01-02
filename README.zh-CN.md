@@ -8,7 +8,7 @@
 
 **音扬 VolPitch** 把平时要装三四个插件才能凑齐的网页音频工具合二为一：**600% 音量放大（防爆音）** + **实时升降调** + **变速不变声** + **三段音效** + **A–B 循环复读**，原生支持 **Firefox 140+**（桌面与 Android 142+）及 **Chrome / Edge 120+**。
 
-<p align="center"><a href="https://isot.si/zh/volpitch/">产品主页</a> · <a href="https://isot.si/zh/volpitch/privacy/">隐私政策</a> · <a href="BUILD.md">构建说明</a> · <a href="CHROMEWEBSTORE.md">商店说明</a> · <a href="LICENSE">MIT 协议</a></p>
+<p align="center"><b><a href="https://microsoftedge.microsoft.com/addons/detail/jollfkijokhhnfajphpcgcllkpcbjnnd">Microsoft Edge 商店安装</a></b> · <a href="https://isot.si/zh/volpitch/">产品主页</a> · <a href="https://isot.si/zh/volpitch/privacy/">隐私政策</a> · <a href="BUILD.md">构建说明</a> · <a href="CHROMEWEBSTORE.md">商店说明</a> · <a href="LICENSE">MIT 协议</a></p>
 
 ---
 
@@ -64,7 +64,8 @@ npm run check
 ```
 
 - **Firefox 140+**：`about:debugging#/runtime/this-firefox` → 临时载入附加组件 → 选择 `dist-firefox/manifest.json`
-- **Chrome / Edge 120+**：`chrome://extensions` → 开启开发者模式 → 加载已解压的扩展程序 → 选择 `dist-chromium/`
+- **Microsoft Edge（商店一键安装）**：[前往 Microsoft Edge 扩展商店安装](https://microsoftedge.microsoft.com/addons/detail/jollfkijokhhnfajphpcgcllkpcbjnnd)
+- **Chrome / Edge 120+（本地加载）**：`chrome://extensions` → 开启开发者模式 → 加载已解压的扩展程序 → 选择 `dist-chromium/`
 
 <details>
 <summary><b>开发者与审核员技术规格（点击展开）</b></summary>
