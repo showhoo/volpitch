@@ -604,6 +604,22 @@ export class VolPitchTabController {
     const candidates = Array.from(this.trackedElements).filter((el) => el.isConnected);
     if (candidates.length === 0) return null;
 
+    // Keep an actively playing, unmuted A-B loop owner pinned across transient seek readyState dips
+    if (this.hasAbLoopState() && this.abOwner) {
+      const ownerEl = this.abOwner.element;
+      if (
+        ownerEl.isConnected &&
+        candidates.includes(ownerEl) &&
+        !ownerEl.paused &&
+        !ownerEl.ended &&
+        !ownerEl.muted &&
+        ownerEl.volume > 0 &&
+        !this.hasAbOwnerSourceChanged(ownerEl, this.abOwner)
+      ) {
+        return ownerEl;
+      }
+    }
+
     const infos = candidates.map((el) => {
       let areaPx = 0;
       if (typeof HTMLVideoElement !== "undefined" && el instanceof HTMLVideoElement) {

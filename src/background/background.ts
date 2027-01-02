@@ -227,8 +227,10 @@ async function getTabByIdOrActive(tabId?: number): Promise<any | null> {
     if (isValidTabId(tabId)) {
       return await tabsApi.get(tabId);
     }
-    const tabs = await tabsApi.query({ active: true, currentWindow: true });
-    return tabs?.[0] ?? null;
+    const lastFocused = await tabsApi.query({ active: true, lastFocusedWindow: true });
+    if (lastFocused?.[0]) return lastFocused[0];
+    const current = await tabsApi.query({ active: true, currentWindow: true });
+    return current?.[0] ?? null;
   } catch {
     return null;
   }

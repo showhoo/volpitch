@@ -1476,8 +1476,22 @@ function sleep(ms: number): Promise<void> {
 }
 
 function findLocalChromiumBinaries(): string[] {
-  const candidates = [
-    process.env.CHROME_BIN,
+  const candidates: Array<string | undefined> = [process.env.CHROME_BIN];
+  const localAppData = process.env.LOCALAPPDATA;
+  if (localAppData) {
+    const pwRoot = path.join(localAppData, "ms-playwright");
+    if (fs.existsSync(pwRoot)) {
+      const dirs = fs
+        .readdirSync(pwRoot)
+        .filter((d) => /^chromium-\d+$/.test(d))
+        .sort()
+        .reverse();
+      for (const d of dirs) {
+        candidates.push(path.join(pwRoot, d, "chrome-win64", "chrome.exe"));
+      }
+    }
+  }
+  candidates.push(
     "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
     "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
     "C:/Program Files/Google/Chrome/Application/chrome.exe",
@@ -1486,7 +1500,7 @@ function findLocalChromiumBinaries(): string[] {
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
     "/usr/bin/microsoft-edge",
-  ];
+  );
   const found: string[] = [];
   for (const c of candidates) {
     if (c && fs.existsSync(c) && !found.includes(c)) {

@@ -655,3 +655,101 @@ test("Live-extension UI audit: body.popup-body uses 100% (not 100vw) so Windows 
   assert.match(bodyBlock, /width:\s*min\(380px,\s*100%\)/);
   assert.match(bodyBlock, /max-width:\s*100%/);
 });
+
+test("Pair-4 audit regression: CORS shield disables DSP-only presets, Active Audio Tabs badge stays synced, and A-B loop owner survives transient seek readyState dip with a 2nd playing audio", async () => {
+  // 1. Source verification for popup CORS preset gating & active tab badge sync
+  const popupSrc = fs.readFileSync(path.join(process.cwd(), "src", "ui", "popup.ts"), "utf8");
+  assert.match(
+    popupSrc,
+    /const presetRequiresDsp = id === "voice" \|\| id === "bass" \|\| id === "night"/,
+    "CORS shield must disable DSP-only presets (voice/bass/night)",
+  );
+  assert.match(
+    popupSrc,
+    /syncCurrentTabBadgeInAudioTabs\(\)/,
+    "Popup must sync active tab badge inside Active Audio Tabs when settings or A-B loop change",
+  );
+
+  // 2. Live VolPitchTabController test: active A-B loop owner stays pinned across readyState=1 seek
+  //    even when a 2nd playing unmuted <audio> exists, yet still clears when owner pauses/detaches
+  const { CONTROLLER_GLOBAL_KEY, VolPitchTabController } = await import("../src/content/audio-controller.js");
+  const g = globalThis as Record<string, any>;
+  const prevDoc = g.document;
+  const prevLoc = g.location;
+  const prevWin = g.window;
+  const prevMO = g.MutationObserver;
+  const prevChrome = g.chrome;
+  const prevBrowser = g.browser;
+
+  const makeAudio = (src: string, currentTime: number) => ({
+    isConnected: true,
+    currentSrc: src,
+    src,
+    srcObject: null,
+    paused: false,
+    ended: false,
+    muted: false,
+    volume: 1,
+    readyState: 4,
+    duration: 10,
+    currentTime,
+    playbackRate: 1,
+    preservesPitch: true,
+    getAttribute: (n: string) => (n === "src" ? src : null),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    play: () => Promise.resolve(),
+  });
+
+  const audio1 = makeAudio("https://studio.example/t1.wav", 1.0);
+  const audio2 = makeAudio("https://studio.example/t2.wav", 0.5);
+  const mediaList = [audio1];
+
+  g.location = { origin: "https://studio.example" };
+  g.MutationObserver = undefined;
+  g.window = { setInterval: () => 1, clearInterval: () => {} };
+  g.document = {
+    documentElement: null,
+    querySelectorAll: (sel: string) => (sel === "video, audio" ? mediaList.filter((m) => m.isConnected) : []),
+    addEventListener: () => {},
+  };
+  g.browser = undefined;
+  g.chrome = { runtime: { id: "vp-test", onMessage: { addListener() {}, removeListener() {} } } };
+
+  try {
+    const ctrl = new VolPitchTabController();
+    ctrl.handleAbAction({ kind: "set-a" });
+    audio1.currentTime = 3.0;
+    const afterB = ctrl.handleAbAction({ kind: "set-b" });
+    assert.equal(afterB.abLoop.enabled, true);
+    assert.equal(afterB.abLoop.aTime, 1.0);
+    assert.equal(afterB.abLoop.bTime, 3.0);
+
+    // Dynamically append 2nd playing unmuted <audio> while audio1 transiently dips readyState=1 during seek
+    mediaList.push(audio2);
+    audio1.readyState = 1;
+    const duringSeek = ctrl.getStatus();
+    assert.equal(
+      duringSeek.abLoop.enabled,
+      true,
+      "Active A-B loop owner must stay pinned across transient readyState=1 seek when 2nd audio plays",
+    );
+    assert.equal(duringSeek.abLoop.aTime, 1.0);
+    assert.equal(duringSeek.abLoop.bTime, 3.0);
+
+    // Pausing audio1 cleanly hands primary focus to audio2 and clears old A-B loop
+    audio1.readyState = 4;
+    audio1.paused = true;
+    const afterPause = ctrl.getStatus();
+    assert.equal(afterPause.abLoop.enabled, false, "Pausing A-B owner must hand focus to playing audio2 and clear loop");
+    ctrl.dispose();
+  } finally {
+    delete g[CONTROLLER_GLOBAL_KEY];
+    g.document = prevDoc;
+    g.location = prevLoc;
+    g.window = prevWin;
+    g.MutationObserver = prevMO;
+    g.chrome = prevChrome;
+    g.browser = prevBrowser;
+  }
+});

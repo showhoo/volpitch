@@ -13,8 +13,22 @@ function sleep(ms: number): Promise<void> {
 }
 
 function findLocalChromiumBinaries(): string[] {
-  const candidates = [
-    process.env.CHROME_BIN,
+  const candidates: Array<string | undefined> = [process.env.CHROME_BIN];
+  const localAppData = process.env.LOCALAPPDATA;
+  if (localAppData) {
+    const pwRoot = path.join(localAppData, "ms-playwright");
+    if (fs.existsSync(pwRoot)) {
+      const dirs = fs
+        .readdirSync(pwRoot)
+        .filter((d) => /^chromium-\d+$/.test(d))
+        .sort()
+        .reverse();
+      for (const d of dirs) {
+        candidates.push(path.join(pwRoot, d, "chrome-win64", "chrome.exe"));
+      }
+    }
+  }
+  candidates.push(
     "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
     "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
     "C:/Program Files/Google/Chrome/Application/chrome.exe",
@@ -23,7 +37,7 @@ function findLocalChromiumBinaries(): string[] {
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
     "/usr/bin/microsoft-edge",
-  ];
+  );
   const found: string[] = [];
   for (const c of candidates) {
     if (c && fs.existsSync(c) && !found.includes(c)) {
@@ -849,6 +863,9 @@ test("Live headless Chromium CDP E2E: real MV3 extension, WAV <audio>, 300% boos
     );
 
     // Round 4 VU Readout transition: once DSP volume boost engages, meter switches from "Direct" to live active dB / CLIP!
+    // Bring popup target to front so document.visibilityState === "visible" enables live VU polling (as in a real popup)
+    await popupCdp.send("Page.enable");
+    await popupCdp.send("Page.bringToFront");
     let activeMeter: { text: string; mode: string } | null = null;
     for (let i = 0; i < 25; i++) {
       activeMeter = await popupCdp.evaluate<{ text: string; mode: string }>(

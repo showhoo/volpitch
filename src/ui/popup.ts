@@ -31,7 +31,7 @@ import {
   sendRuntimeMessage,
   uiText,
 } from "../shared/platform.js";
-import { applyPreset, cloneDefaultSettings } from "../shared/presets.js";
+import { applyPreset, cloneDefaultSettings, formatBadgeState } from "../shared/presets.js";
 import { loadUiPreferences, saveUiPreferences } from "../shared/storage.js";
 import type {
   AbLoopAction,
@@ -479,18 +479,24 @@ class VolPitchPopupApp {
 
   private renderPresetsRow(): void {
     const disabled = !this.supported || this.hostPermissionMissing;
+    const dspBlockedByCors = this.status.corsDegraded;
     clearChildren(this.presetsRow);
     for (const id of PRESET_ORDER) {
       const active = this.settings.presetId === id;
+      const presetRequiresDsp = id === "voice" || id === "bass" || id === "night";
       const btn = el("button", {
         type: "button",
         className: "chip-btn",
         text: presetLabel(this.prefs.language, id),
-        disabled,
+        disabled: disabled || (dspBlockedByCors && presetRequiresDsp),
         attrs: { "aria-pressed": String(active) },
         on: {
           click: () => {
-            const next = applyPreset(id);
+            const base = applyPreset(id);
+            const next =
+              dspBlockedByCors && id === "practice"
+                ? { ...base, eq: { bass: 0, mid: 0, treble: 0 } }
+                : base;
             this.updateSettings(next, true);
           },
         },
@@ -625,6 +631,8 @@ class VolPitchPopupApp {
     this.chkRememberSite.checked = this.rememberSite;
     this.siteHostnamePill.textContent = this.hostname ? `· ${this.hostname}` : "";
     this.resetBtn.disabled = disabled;
+
+    this.syncCurrentTabBadgeInAudioTabs();
   }
 
   private renderAbLoop(): void {
@@ -694,6 +702,20 @@ class VolPitchPopupApp {
       this.abRangeBar.style.width = "0%";
       this.abMarkerA.hidden = true;
       this.abMarkerB.hidden = true;
+    }
+
+    this.syncCurrentTabBadgeInAudioTabs();
+  }
+
+  private syncCurrentTabBadgeInAudioTabs(): void {
+    if (this.tabId < 0 || this.audioTabs.length === 0) return;
+    const target = this.audioTabs.find((t) => t.tabId === this.tabId);
+    if (!target) return;
+    const nextBadge = formatBadgeState(this.settings, this.status.abLoop).text;
+    if (target.badgeText !== nextBadge) {
+      target.badgeText = nextBadge;
+      target.settings = { ...this.settings, eq: { ...this.settings.eq } };
+      this.renderAudioTabs();
     }
   }
 
